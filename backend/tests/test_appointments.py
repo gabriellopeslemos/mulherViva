@@ -342,6 +342,39 @@ def test_admin_cancel_and_move_tells_waitlist_the_freed_date(db, effects):
     assert payload(effects, "waitlist") == DAY
 
 
+def test_admin_cancel_and_move_emails_the_appointment_as_it_was(db, effects):
+    """Regression: the e-mail showed a date and a specialty the patient never had."""
+    db.add(Specialty(id=3, name="Nutrição", slug="nutricao"))
+    appt = add_appointment(db)
+    before = lifecycle.snapshot(db, appt)
+    changes = {
+        "status": "cancelled",
+        "date": OTHER_DAY,
+        "start_time": time(15),
+        "end_time": time(16),
+        "type": "presencial_rj",
+        "specialty_id": 3,
+    }
+    lifecycle.edit_by_admin(db, appt, changes)
+    assert payload(effects, "cancelled") == before
+    assert (appt.date, appt.specialty_id) == (OTHER_DAY, 3)  # the edit itself is kept
+
+
+def test_admin_cancel_goes_to_the_corrected_contact(db, effects):
+    appt = add_appointment(db)
+    lifecycle.edit_by_admin(
+        db, appt, {"status": "cancelled", "date": OTHER_DAY, "client_email": "nova@example.com"}
+    )
+    cancelled = payload(effects, "cancelled")
+    assert (cancelled["client_email"], cancelled["date"]) == ("nova@example.com", DAY)
+
+
+def test_admin_confirm_and_move_emails_the_new_time(db, effects):
+    appt = add_appointment(db, status="pending")
+    lifecycle.edit_by_admin(db, appt, {"status": "confirmed", "date": OTHER_DAY})
+    assert payload(effects, "confirmed")["date"] == OTHER_DAY
+
+
 def test_admin_editing_a_cancelled_appointment_does_not_renotify(db, effects):
     appt = add_appointment(db, status="cancelled")
     lifecycle.edit_by_admin(db, appt, {"status": "cancelled", "date": OTHER_DAY})
@@ -449,6 +482,22 @@ def test_cancel_and_move_reaches_who_waits_for_the_freed_date(db, monkeypatch):
     appt = add_appointment(db)
     lifecycle.edit_by_admin(db, appt, {"status": "cancelled", "date": OTHER_DAY})
     assert told == ["Liberada"]
+
+
+def test_cancel_and_change_specialty_reaches_who_waits_for_the_freed_one(db, monkeypatch):
+    """Regression: the waitlist of the new specialty was told instead."""
+    told = []
+    monkeypatch.setattr(google_calendar, "schedule_sync", lambda id_: None)
+    monkeypatch.setattr(notifications, "notify_booking_cancelled", lambda appt: None)
+    monkeypatch.setattr(notifications, "notify_waitlist_slot", told.append)
+    db.add(Specialty(id=3, name="Nutrição", slug="nutricao"))
+    for id_ in (3, 1):
+        db.add(
+            WaitlistEntry(specialty_id=id_, client_name=f"Espera {id_}", client_email="w@x.com")
+        )
+    appt = add_appointment(db)
+    lifecycle.edit_by_admin(db, appt, {"status": "cancelled", "specialty_id": 3})
+    assert [(e["client_name"], e["specialty_name"]) for e in told] == [("Espera 1", "Ginecologia")]
 
 
 # ---- reminders ----

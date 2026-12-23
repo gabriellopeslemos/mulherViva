@@ -197,7 +197,9 @@ def edit_by_admin(
 
     A status change to confirmed/cancelled is what the patient hears about; a
     move is only announced when the status stayed the same. The waitlist is
-    told about cancellations, not about moves.
+    told about cancellations, not about moves. What is cancelled is the
+    appointment as it was: its old time and specialty are what the patient knew
+    and what is now free, whatever else this edit changes.
     """
     if "specialty_id" in changes:
         _require_specialty(db, changes["specialty_id"])
@@ -215,18 +217,25 @@ def edit_by_admin(
         exclude_id=appointment.id,
     )
 
-    freed_date = appointment.date
+    before = snapshot(db, appointment)
+    freed_specialty_id = appointment.specialty_id
     status_changed = status != appointment.status
+    cancelled = status_changed and status == "cancelled"
     moved = _apply(db, appointment, changes)
 
     if notify_email and appointment.client_email:
-        if status_changed:
-            # no-op for statuses other than confirmed/cancelled
-            notifications.notify_status_change(snapshot(db, appointment), status)
+        appt = snapshot(db, appointment)
+        if cancelled:
+            # the contact may have been corrected in this same edit
+            contact = {f: appt[f] for f in ("client_name", "client_email", "client_phone")}
+            notifications.notify_booking_cancelled({**before, **contact})
+        elif status_changed:
+            if status == "confirmed":
+                notifications.notify_booking_confirmed(appt)
         elif moved and status != "cancelled":
-            notifications.notify_booking_rescheduled(snapshot(db, appointment))
-    if status_changed and status == "cancelled":
-        waitlist.notify_next(db, appointment.specialty_id, freed_date)
+            notifications.notify_booking_rescheduled(appt)
+    if cancelled:
+        waitlist.notify_next(db, freed_specialty_id, before["date"])
 
 
 def delete(db: Session, appointment: Appointment) -> None:

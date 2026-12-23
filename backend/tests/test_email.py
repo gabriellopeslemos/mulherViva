@@ -1,6 +1,8 @@
+import re
 from datetime import date, time
 
 import httpx
+import pytest
 
 import app.services.email as email_service
 from app.services.email import (
@@ -15,6 +17,27 @@ from app.services.email import (
     send_internal_new_booking,
     send_marketing_blog_post,
 )
+
+
+@pytest.fixture(autouse=True)
+def settings(monkeypatch):
+    settings = _settings()
+    monkeypatch.setattr(email_service, "get_settings", lambda: settings)
+    return settings
+
+
+def _appt(**overrides):
+    return {
+        "client_name": "Maria",
+        "client_email": "paciente@email.com",
+        "client_phone": "",
+        "specialty_name": "Ginecologia",
+        "date": date(2026, 6, 11),
+        "start_time": time(9, 0),
+        "end_time": time(10, 0),
+        "type": "online",
+        **overrides,
+    }
 
 
 def test_format_date_pt():
@@ -36,12 +59,11 @@ def test_format_time_pt():
 
 def test_html_contains_booking_details():
     html_out = booking_confirmation_html(
-        client_name="Maria Souza",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="online",
+        _appt(
+            client_name="Maria Souza",
+            start_time=time(14, 0),
+            end_time=time(15, 0),
+        )
     )
     assert ">Maria</em>." in html_out
     assert "Quinta-feira, 11 de junho" in html_out
@@ -52,17 +74,10 @@ def test_html_contains_booking_details():
     assert "Mulher Viva" in html_out
 
 
-def test_html_presencial_includes_address_when_configured():
-    html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="presencial",
-        clinic_address="Rua das Flores, 123 - Centro",
-        map_image_url="https://mulherviva.org/email-map.png",
-    )
+def test_html_presencial_includes_address_when_configured(settings):
+    settings.clinic_address = "Rua das Flores, 123 - Centro"
+    settings.clinic_map_image_url = "https://mulherviva.org/email-map.png"
+    html_out = booking_confirmation_html(_appt(specialty_name="Nutrição", type="presencial"))
     assert "Presencial" in html_out
     assert ">Rua das Flores</a>" in html_out
     assert "123 - Centro" in html_out
@@ -70,45 +85,30 @@ def test_html_presencial_includes_address_when_configured():
     assert "google.com/maps/search" in html_out
 
 
-def test_html_presencial_without_map_still_shows_address():
-    html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="presencial",
-        clinic_address="Rua das Flores, 123 - Centro",
-    )
+def test_reminder_shows_address_without_map(settings):
+    settings.clinic_address = "Rua das Flores, 123 - Centro"
+    html_out = booking_reminder_html(_appt(type="presencial"))
     assert ">Rua das Flores</a>" in html_out
-    assert "<img src=\"https://" not in html_out
+    assert "clinic-map" not in html_out
+    assert "Rua das Flores" not in booking_reminder_html(_appt())
 
 
-def test_html_shows_price_when_configured():
-    kwargs = dict(
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
-    with_price = booking_confirmation_html(**kwargs, price="R$800")
+def test_html_shows_price_when_configured(settings):
+    settings.consultation_price = "R$800"
+    with_price = booking_confirmation_html(_appt())
     assert 'class="tk-price"' in with_price
     assert ">R$800</p>" in with_price
-    assert 'class="tk-price"' not in booking_confirmation_html(**kwargs)
+    settings.consultation_price = ""
+    assert 'class="tk-price"' not in booking_confirmation_html(_appt())
 
 
 def test_html_buttons_share_a_row_inside_ticket():
     html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-        manage_link="https://mulherviva.org/?manage=abc",
-        calendar_link="https://calendar.google.com/x",
+        _appt(
+            specialty_name="Nutrição",
+            manage_link="https://mulherviva.org/?manage=abc",
+            calendar_link="https://calendar.google.com/x",
+        )
     )
     assert html_out.count('class="tk-btn" width="50%"') == 2
     assert "Adicionar à agenda" in html_out
@@ -116,27 +116,18 @@ def test_html_buttons_share_a_row_inside_ticket():
     assert "Precisa remarcar" not in html_out
 
 
-def test_html_online_omits_address():
-    html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-        clinic_address="Rua das Flores, 123 - Centro",
-    )
+def test_html_online_omits_address(settings):
+    settings.clinic_address = "Rua das Flores, 123 - Centro"
+    html_out = booking_confirmation_html(_appt(specialty_name="Nutrição"))
     assert "Rua das Flores" not in html_out
 
 
 def test_html_escapes_user_input():
     html_out = booking_confirmation_html(
-        client_name="<script>alert(1)</script>",
-        specialty_name="Gineco & Obstetrícia <b>",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
+        _appt(
+            client_name="<script>alert(1)</script>",
+            specialty_name="Gineco & Obstetrícia <b>",
+        )
     )
     assert "<script>" not in html_out
     assert "&lt;script&gt;" in html_out
@@ -160,15 +151,7 @@ def _settings(api_key=""):
 
 def test_send_returns_false_without_api_key(monkeypatch):
     monkeypatch.setattr(email_service, "get_settings", lambda: _settings(api_key=""))
-    ok = send_booking_confirmation(
-        to_email="x@y.com",
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
+    ok = send_booking_confirmation(_appt(client_email="x@y.com"))
     assert ok is False
 
 
@@ -179,15 +162,7 @@ def test_send_swallows_http_errors(monkeypatch):
         raise httpx.ConnectError("offline")
 
     monkeypatch.setattr(httpx, "post", boom)
-    ok = send_booking_confirmation(
-        to_email="x@y.com",
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
+    ok = send_booking_confirmation(_appt(client_email="x@y.com"))
     assert ok is False
 
 
@@ -202,15 +177,7 @@ def test_send_posts_to_resend(monkeypatch):
         return httpx.Response(200, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "post", fake_post)
-    ok = send_booking_confirmation(
-        to_email="paciente@email.com",
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="presencial",
-    )
+    ok = send_booking_confirmation(_appt(type="presencial"))
     assert ok is True
     assert captured["url"] == email_service.RESEND_API_URL
     assert captured["headers"]["Authorization"] == "Bearer re_test"
@@ -221,44 +188,26 @@ def test_send_posts_to_resend(monkeypatch):
 
 def test_confirmation_html_includes_optional_links():
     html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-        manage_link="https://mulherviva.org/?manage=tok123",
-        calendar_link="https://calendar.google.com/calendar/render?action=TEMPLATE",
+        _appt(
+            manage_link="https://mulherviva.org/?manage=tok123",
+            calendar_link="https://calendar.google.com/calendar/render?action=TEMPLATE",
+        )
     )
     assert "https://mulherviva.org/?manage=tok123" in html_out
     assert "https://calendar.google.com/calendar/render?action=TEMPLATE" in html_out
 
 
-def test_confirmation_footer_links_site_and_whatsapp():
-    html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-        site_url="https://mulherviva.org",
-        whatsapp_number="+55 (61) 99999-0000",
-    )
+def test_confirmation_footer_links_site_and_whatsapp(settings):
+    settings.site_url = "https://mulherviva.org"
+    settings.clinic_whatsapp = "+55 (61) 99999-0000"
+    html_out = booking_confirmation_html(_appt())
     assert 'href="https://mulherviva.org"' in html_out
     assert "https://wa.me/5561999990000?text=" in html_out
     assert "não responda este e-mail" in html_out
 
 
 def test_confirmation_footer_omits_whatsapp_when_unset():
-    html_out = booking_confirmation_html(
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
+    html_out = booking_confirmation_html(_appt())
     assert "wa.me" not in html_out
 
 
@@ -272,14 +221,11 @@ def test_send_confirmation_attaches_ics(monkeypatch):
 
     monkeypatch.setattr(httpx, "post", fake_post)
     ok = send_booking_confirmation(
-        to_email="paciente@email.com",
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="online",
-        ics="BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+        _appt(
+            start_time=time(14, 0),
+            end_time=time(15, 0),
+            ics="BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+        )
     )
     assert ok is True
     assert captured["json"]["attachments"][0]["filename"] == "consulta.ics"
@@ -287,31 +233,22 @@ def test_send_confirmation_attaches_ics(monkeypatch):
 
 def test_reminder_html_contains_booking_details():
     html_out = booking_reminder_html(
-        client_name="Maria Souza",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="online",
-        manage_link="https://mulherviva.org/?manage=tok123",
+        _appt(
+            client_name="Maria Souza",
+            start_time=time(14, 0),
+            end_time=time(15, 0),
+            manage_link="https://mulherviva.org/?manage=tok123",
+        )
     )
-    assert "Olá, Maria!" in html_out
+    assert ">Maria</em>." in html_out
     assert "amanhã" in html_out
-    assert "quinta-feira, 11 de junho de 2026" in html_out
+    assert "Quinta-feira, 11 de junho de 2026" in html_out
     assert "https://mulherviva.org/?manage=tok123" in html_out
 
 
 def test_send_reminder_returns_false_without_api_key(monkeypatch):
     monkeypatch.setattr(email_service, "get_settings", lambda: _settings(api_key=""))
-    ok = send_booking_reminder(
-        to_email="x@y.com",
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
+    ok = send_booking_reminder(_appt(client_email="x@y.com"))
     assert ok is False
 
 
@@ -324,15 +261,7 @@ def test_send_reminder_posts_to_resend(monkeypatch):
         return httpx.Response(200, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "post", fake_post)
-    ok = send_booking_reminder(
-        to_email="paciente@email.com",
-        client_name="Maria",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="online",
-    )
+    ok = send_booking_reminder(_appt(start_time=time(14, 0), end_time=time(15, 0)))
     assert ok is True
     assert "amanhã" in captured["json"]["subject"]
 
@@ -356,7 +285,7 @@ def test_marketing_html_omits_image_when_absent():
         excerpt="Resumo",
         post_url="https://mulherviva.org/blog/12",
     )
-    assert "<img" not in html_out
+    assert re.findall(r'<img src="([^"]+)', html_out) == ["cid:logo-mark"] * 2
 
 
 def test_marketing_html_escapes_user_input():
@@ -422,50 +351,34 @@ def test_send_marketing_blog_post_defaults_subject_to_title(monkeypatch):
 
 def test_internal_booking_html_contains_details():
     html_out = internal_new_booking_html(
-        client_name="Maria Souza",
-        client_email="maria@email.com",
-        client_phone="(11) 99999-0000",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="online",
+        _appt(
+            client_name="Maria Souza",
+            client_email="maria@email.com",
+            client_phone="(11) 99999-0000",
+            start_time=time(14, 0),
+            end_time=time(15, 0),
+        )
     )
     assert "Maria Souza" in html_out
     assert "maria@email.com" in html_out
     assert "(11) 99999-0000" in html_out
     assert "Ginecologia" in html_out
-    assert "quinta-feira, 11 de junho de 2026" in html_out
+    assert "Quinta-feira, 11 de junho de 2026" in html_out
     assert "Novo agendamento" in html_out
 
 
 def test_internal_booking_html_flags_first_visit():
-    html_out = internal_new_booking_html(
-        client_name="Maria",
-        client_email="maria@email.com",
-        client_phone="",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-        is_first_visit=True,
-    )
+    html_out = internal_new_booking_html(_appt(client_email="maria@email.com", is_first_visit=True))
     assert "Primeira consulta" in html_out
 
 
 def test_internal_booking_html_includes_reason_and_notes():
     html_out = internal_new_booking_html(
-        client_name="Maria",
-        client_email="maria@email.com",
-        client_phone="",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-        reason="Dor pélvica recorrente",
-        notes="Prefere atendimento pela manhã",
+        _appt(
+            client_email="maria@email.com",
+            reason="Dor pélvica recorrente",
+            notes="Prefere atendimento pela manhã",
+        )
     )
     assert "Dor pélvica recorrente" in html_out
     assert "Prefere atendimento pela manhã" in html_out
@@ -473,17 +386,7 @@ def test_internal_booking_html_includes_reason_and_notes():
 
 def test_send_internal_new_booking_returns_false_without_api_key(monkeypatch):
     monkeypatch.setattr(email_service, "get_settings", lambda: _settings(api_key=""))
-    ok = send_internal_new_booking(
-        to_email="equipe@mulherviva.org",
-        client_name="Maria",
-        client_email="maria@email.com",
-        client_phone="",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
+    ok = send_internal_new_booking("equipe@mulherviva.org", _appt(client_email="maria@email.com"))
     assert ok is False
 
 
@@ -497,15 +400,15 @@ def test_send_internal_new_booking_posts_to_resend(monkeypatch):
 
     monkeypatch.setattr(httpx, "post", fake_post)
     ok = send_internal_new_booking(
-        to_email="equipe@mulherviva.org",
-        client_name="Maria Souza",
-        client_email="maria@email.com",
-        client_phone="(11) 99999-0000",
-        specialty_name="Ginecologia",
-        day=date(2026, 6, 11),
-        start=time(14, 0),
-        end=time(15, 0),
-        modality="presencial",
+        "equipe@mulherviva.org",
+        _appt(
+            client_name="Maria Souza",
+            client_email="maria@email.com",
+            client_phone="(11) 99999-0000",
+            start_time=time(14, 0),
+            end_time=time(15, 0),
+            type="presencial",
+        ),
     )
     assert ok is True
     assert captured["json"]["to"] == ["equipe@mulherviva.org"]
@@ -518,7 +421,7 @@ def test_booking_links_html_lists_every_appointment():
 
     html_out = booking_links_html(
         client_name="Maria Souza",
-        appointments=[
+        appts=[
             {
                 "specialty_name": "Ginecologia",
                 "date": date(2026, 6, 11),
@@ -537,9 +440,9 @@ def test_booking_links_html_lists_every_appointment():
             },
         ],
     )
-    assert "Olá, Maria!" in html_out
-    assert "quinta-feira, 11 de junho de 2026" in html_out
-    assert "quinta-feira, 18 de junho de 2026" in html_out
+    assert ">Maria</em>." in html_out
+    assert "Quinta-feira, 11 de junho" in html_out
+    assert "Quinta-feira, 18 de junho" in html_out
     assert "https://site/?manage=tok1" in html_out
     assert "https://site/?manage=tok2" in html_out
     assert html_out.count("Reagendar ou cancelar") == 2
@@ -551,7 +454,7 @@ def test_booking_links_html_escapes_untrusted_fields():
 
     html_out = booking_links_html(
         client_name="<b>Eva</b>",
-        appointments=[
+        appts=[
             {
                 "specialty_name": "<script>x</script>",
                 "date": date(2026, 6, 11),
@@ -569,9 +472,7 @@ def test_booking_links_html_escapes_untrusted_fields():
 
 
 def test_send_booking_links_without_api_key_returns_false(monkeypatch):
-    monkeypatch.setattr(
-        email_service, "get_settings", lambda: type("S", (), {"resend_api_key": ""})()
-    )
+    monkeypatch.setattr(email_service, "get_settings", lambda: _settings(api_key=""))
     assert (
         email_service.send_booking_links(
             "a@b.com",
@@ -603,13 +504,11 @@ def test_send_confirmation_embeds_logo_and_map_inline(monkeypatch):
 
     monkeypatch.setattr(email_service.httpx, "post", fake_post)
     ok = send_booking_confirmation(
-        to_email="maria@example.com",
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="presencial",
+        _appt(
+            client_email="maria@example.com",
+            specialty_name="Nutrição",
+            type="presencial",
+        )
     )
     assert ok is True
     body = captured["json"]
@@ -633,14 +532,6 @@ def test_send_confirmation_online_skips_map(monkeypatch):
         return httpx.Response(200, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(email_service.httpx, "post", fake_post)
-    send_booking_confirmation(
-        to_email="maria@example.com",
-        client_name="Maria",
-        specialty_name="Nutrição",
-        day=date(2026, 6, 11),
-        start=time(9, 0),
-        end=time(10, 0),
-        modality="online",
-    )
+    send_booking_confirmation(_appt())
     cids = [a.get("content_id") for a in captured["json"]["attachments"]]
     assert cids == ["logo-mark"]
