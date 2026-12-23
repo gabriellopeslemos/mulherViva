@@ -401,11 +401,34 @@ def test_admin_edit_rejects_bad_input(db, effects):
 
 # ---- delete ----
 
-def test_delete_only_removes_the_calendar_event(db, effects):
-    appt = add_appointment(db, google_event_id="evt")
+@pytest.mark.parametrize("status", ["pending", "confirmed"])
+def test_delete_upcoming_tells_patient_and_waitlist(db, effects, status):
+    appt = add_appointment(db, google_event_id="evt", status=status)
+    expected = lifecycle.snapshot(db, appt)
     lifecycle.delete(db, appt)
     assert db.query(Appointment).count() == 0
-    assert effects == [("event_delete", "evt")]
+    assert effects == [("event_delete", "evt"), ("cancelled", expected), ("waitlist", DAY)]
+
+
+def test_delete_without_email_still_tells_waitlist(db, effects):
+    lifecycle.delete(db, add_appointment(db, client_email=None))
+    assert names(effects) == ["event_delete", "waitlist"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "cancelled"},
+        {"status": "completed"},
+        {"status": "no_show"},
+        {"date": date.today() - timedelta(days=1)},
+    ],
+    ids=["cancelled", "completed", "no_show", "past"],
+)
+def test_delete_of_what_would_not_happen_is_silent(db, effects, overrides):
+    lifecycle.delete(db, add_appointment(db, **overrides))
+    assert db.query(Appointment).count() == 0
+    assert names(effects) == ["event_delete"]
 
 
 # ---- waitlist, for real ----

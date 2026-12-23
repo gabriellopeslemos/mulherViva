@@ -230,11 +230,23 @@ def edit_by_admin(
 
 
 def delete(db: Session, appointment: Appointment) -> None:
-    """Hard delete. Only the calendar event goes with it: nobody is notified."""
+    """Hard delete. If it was still going to happen, this is also a cancellation:
+    the patient and the waitlist are told. Removing a cancelled or past
+    appointment is just cleanup and stays silent."""
+    was_upcoming = (
+        appointment.status in ("pending", "confirmed")
+        and datetime.combine(appointment.date, appointment.start_time) > datetime.now()
+    )
     event_id = appointment.google_event_id
+    appt = snapshot(db, appointment)
+    specialty_id = appointment.specialty_id
     db.delete(appointment)
     db.commit()
     google_calendar.schedule_event_delete(event_id)
+    if was_upcoming:
+        if appt["client_email"]:
+            notifications.notify_booking_cancelled(appt)
+        waitlist.notify_next(db, specialty_id, appt["date"])
 
 
 # ---- reminders ----
