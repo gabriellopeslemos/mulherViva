@@ -138,6 +138,8 @@ class SlotsDayOut(BaseModel):
 
 class SlotsResponse(BaseModel):
     days: list[SlotsDayOut]
+    # Last day open to patients (max_booking_advance_days); null = no limit.
+    last_date: date_type | None
 
 
 # ---- bookings / appointments ----

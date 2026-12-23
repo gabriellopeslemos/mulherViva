@@ -1,5 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
+import {
+  daysBetween,
+  isSameSlot,
+  pageOfDays,
+  parseIsoDate,
+  previousOpenPage,
+  seekOpenPage,
+  slotKey,
+  toIsoDate,
+} from '../lib/slots'
 
 const WEEKDAY_LABELS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb']
 const MONTH_LABELS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
@@ -11,18 +21,6 @@ const STATUS_LABELS = {
   no_show: 'Não compareceu',
 }
 
-function toIsoDate(date) {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
-}
-
-function parseIsoDate(iso) {
-  const [y, m, d] = iso.split('-').map(Number)
-  return new Date(y, m - 1, d)
-}
-
 function formatLongDate(iso) {
   return parseIsoDate(iso).toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' })
 }
@@ -31,7 +29,11 @@ export default function ManageBooking({ token, onClose }) {
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
   const [mode, setMode] = useState('view') // view | reschedule | done
-  const [days, setDays] = useState(null)
+  // Dias carregados de hoje em diante, já só com a modalidade da consulta;
+  // `page` é a página à mostra (-1 quando não há vaga até `horizon`).
+  const [agenda, setAgenda] = useState(null)
+  const [loadingPage, setLoadingPage] = useState(false)
+  const lastRequest = useRef(0)
   const [selectedDate, setSelectedDate] = useState(null)
   const [selectedSlot, setSelectedSlot] = useState(null)
   const [actionError, setActionError] = useState(null)
@@ -47,22 +49,63 @@ export default function ManageBooking({ token, onClose }) {
       )
   }, [token])
 
-  const loadSlots = () => {
-    setMode('reschedule')
-    setDays(null)
-    setSelectedDate(null)
-    setSelectedSlot(null)
-    setActionError(null)
-    const from = new Date()
-    const to = new Date()
-    to.setDate(to.getDate() + 13)
-    api
-      .get(`/api/bookings/manage/${token}/slots?date_from=${toIsoDate(from)}&date_to=${toIsoDate(to)}`)
-      .then((d) => setDays(d.days))
-      .catch(() => setActionError('Não foi possível carregar os horários.'))
+  const todayIso = toIsoDate(new Date())
+
+  const seekPage = async (from, page) => {
+    lastRequest.current += 1
+    const request = lastRequest.current
+    setLoadingPage(true)
+    try {
+      const found = await seekOpenPage(from, page, {
+        todayIso,
+        modality: data.type,
+        fetchDays: (first, last) =>
+          api.get(`/api/bookings/manage/${token}/slots?date_from=${first}&date_to=${last}`),
+      })
+      if (request !== lastRequest.current) return
+      // Nada dali em diante: fica na última página anterior com vaga, se houver.
+      const shown = found.page === -1 ? previousOpenPage(found.days, page + 1) : found.page
+      setAgenda({ ...found, page: shown, atEnd: found.page === -1 })
+    } catch {
+      if (request === lastRequest.current) setActionError('Não foi possível carregar os horários.')
+    } finally {
+      if (request === lastRequest.current) setLoadingPage(false)
+    }
   }
 
-  const selectedDay = useMemo(() => days?.find((d) => d.date === selectedDate) || null, [days, selectedDate])
+  const clearSelection = () => {
+    setSelectedDate(null)
+    setSelectedSlot(null)
+  }
+
+  // `message` explica por que os horários foram recarregados e segue à mostra.
+  const loadSlots = ({ page = 0, message = null } = {}) => {
+    setMode('reschedule')
+    setAgenda(null)
+    clearSelection()
+    setActionError(message)
+    seekPage({ days: [], horizon: null }, page)
+  }
+
+  const nextPage = () => {
+    clearSelection()
+    setActionError(null)
+    seekPage(agenda, agenda.page + 1)
+  }
+
+  const previousPage = () => {
+    clearSelection()
+    setAgenda((a) => ({ ...a, page: previousOpenPage(a.days, a.page), atEnd: false }))
+  }
+
+  const visibleDays = agenda ? pageOfDays(agenda.days, Math.max(agenda.page, 0)) : []
+  const selectedDay = visibleDays.find((d) => d.date === selectedDate) || null
+  const hasPrevious = Boolean(agenda) && previousOpenPage(agenda.days, agenda.page) >= 0
+  const hasNext =
+    Boolean(agenda) &&
+    !agenda.atEnd &&
+    visibleDays.length > 0 &&
+    visibleDays[visibleDays.length - 1].date < agenda.horizon
 
   const handleCancel = async () => {
     setBusy(true)
@@ -93,8 +136,10 @@ export default function ManageBooking({ token, onClose }) {
       setMode('done')
     } catch (err) {
       if (err.status === 409) {
-        setActionError('Esse horário acabou de ser reservado. Escolha outro.')
-        loadSlots()
+        loadSlots({
+          page: agenda.page,
+          message: 'Esse horário acabou de ser reservado. Escolha outro.',
+        })
       } else {
         setActionError(err.detail || 'Não foi possível reagendar.')
       }
@@ -146,7 +191,7 @@ export default function ManageBooking({ token, onClose }) {
               </p>
             ) : mode === 'view' ? (
               <div className="manage-actions">
-                <button className="btn btn-primary" type="button" onClick={loadSlots}>
+                <button className="btn btn-primary" type="button" onClick={() => loadSlots()}>
                   Reagendar
                 </button>
                 <button className="btn btn-outline manage-danger" type="button" onClick={handleCancel} disabled={busy}>
@@ -156,13 +201,13 @@ export default function ManageBooking({ token, onClose }) {
             ) : (
               <div className="manage-reschedule">
                 <span className="booking-step__label">Escolha um novo horário</span>
-                {!days && <p className="booking-hint">Carregando horários...</p>}
-                {days && days.every((d) => d.slots.length === 0) && (
-                  <p className="booking-hint">Sem horários disponíveis nos próximos 14 dias.</p>
+                {!agenda && <p className="booking-hint">Carregando horários...</p>}
+                {agenda?.page === -1 && (
+                  <p className="booking-hint">Sem horários disponíveis nos próximos {daysBetween(todayIso, agenda.horizon)} dias.</p>
                 )}
-                {days && (
+                {agenda && (
                   <div className="booking-chips">
-                    {days.map((d) => {
+                    {visibleDays.map((d) => {
                       const date = parseIsoDate(d.date)
                       return (
                         <button
@@ -184,13 +229,33 @@ export default function ManageBooking({ token, onClose }) {
                     })}
                   </div>
                 )}
+                {(hasPrevious || hasNext) && (
+                  <div className="manage-actions">
+                    <button
+                      className="btn btn-outline"
+                      type="button"
+                      onClick={previousPage}
+                      disabled={!hasPrevious || loadingPage || busy}
+                    >
+                      Datas anteriores
+                    </button>
+                    <button
+                      className="btn btn-outline"
+                      type="button"
+                      onClick={nextPage}
+                      disabled={!hasNext || loadingPage || busy}
+                    >
+                      {loadingPage ? 'Buscando...' : 'Próximas datas'}
+                    </button>
+                  </div>
+                )}
                 {selectedDay && (
                   <div className="booking-chips">
                     {selectedDay.slots.map((slot) => (
                       <button
-                        key={slot.start}
+                        key={slotKey(slot)}
                         type="button"
-                        className={`booking-chip${selectedSlot?.start === slot.start ? ' is-selected' : ''}`}
+                        className={`booking-chip${isSameSlot(selectedSlot, slot) ? ' is-selected' : ''}`}
                         onClick={() => setSelectedSlot(slot)}
                       >
                         {slot.start.slice(0, 5)}
