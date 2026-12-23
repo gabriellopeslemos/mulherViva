@@ -23,7 +23,7 @@ const BlogPanel = lazy(() => import('./components/BlogPanel'))
 const ManageBooking = lazy(() => import('./components/ManageBooking'))
 const BlogPage = lazy(() => import('./pages/BlogPage'))
 const PostPage = lazy(() => import('./pages/PostPage'))
-import { api } from './lib/api'
+import { api, resolveMediaUrl } from './lib/api'
 import { useAdminSession } from './lib/adminSession'
 import { useAvailableImage } from './lib/useAvailableImage'
 import {
@@ -625,7 +625,7 @@ function Landing() {
             id: post.id,
             title: post.title,
             date: formatPostDate(post.published_at),
-            image: post.image_url,
+            image: resolveMediaUrl(post.image_url),
             tag: post.tag || 'Blog',
             permalink: post.permalink,
             pinned: post.pinned,

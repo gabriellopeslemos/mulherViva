@@ -1,5 +1,8 @@
+import { rmSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import {
+  API_URL,
   newApi,
   adminApi,
   specialtyBySlug,
@@ -1572,6 +1575,94 @@ test('39. excluir consulta só avisa sobre e-mail e lista de espera quando eles 
     }
   } finally {
     await deleteAppointmentsNamed(s.admin.ctx, 'Aviso E2E')
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 40–41. Capa do blog
+// =====================================================================
+
+test('40. capa enviada por upload salva e carrega na landing, no /blog e no post', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const titulo = `Capa E2E ${Date.now()}`
+  let url
+  try {
+    await openBlogPanel(page)
+    await page.getByRole('button', { name: '+ Nova publicação' }).first().click()
+    const form = page.getByRole('dialog', { name: 'Nova publicação' })
+    await form.getByLabel('Título').fill(titulo)
+    await form.getByLabel('Status').selectOption('published')
+    await form.getByPlaceholder('Escreva o conteúdo da publicação em Markdown').fill('Texto.')
+    const capa = form.getByPlaceholder('https://...')
+    await form.locator('.bp-cover-row input[type="file"]').setInputFiles(pngFile)
+    await expect(capa).toHaveValue(/^\/uploads\//)
+    url = await capa.inputValue()
+    await form.getByRole('button', { name: 'Salvar' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Publicação criada.' })).toBeVisible()
+
+    const id = (await (await s.admin.ctx.get('/api/admin/blog')).json()).find(
+      (p) => p.title === titulo,
+    ).id
+    const carregou = async (img) => {
+      await img.scrollIntoViewIfNeeded()
+      await expect(img).toHaveAttribute('src', `${API_URL}${url}`)
+      await expect.poll(() => img.evaluate((el) => el.naturalWidth)).toBeGreaterThan(0)
+    }
+    await page.goto('/')
+    await page.locator('#blog').scrollIntoViewIfNeeded()
+    await carregou(page.locator('.blog-slide', { hasText: titulo }).locator('img'))
+    await page.goto('/blog')
+    await carregou(page.locator('.blog-card', { hasText: titulo }).locator('img'))
+    await page.goto(`/blog/${id}`)
+    await carregou(page.locator('.post-cover img'))
+  } finally {
+    const posts = await (await s.admin.ctx.get('/api/admin/blog')).json()
+    for (const p of posts) {
+      if (p.title === titulo) await s.admin.ctx.delete(`/api/admin/blog/${p.id}`)
+    }
+    // O backend não remove o arquivo ao excluir o post.
+    if (url) rmSync(join('backend', 'uploads', basename(url)), { force: true })
+    await s.dispose()
+  }
+})
+
+test('41. endereço da capa: aceita URL http(s) e recusa outros esquemas e caminhos', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const titulo = `Capa E2E ${Date.now()}`
+  try {
+    await openBlogPanel(page)
+    await page.getByRole('button', { name: '+ Nova publicação' }).first().click()
+    const form = page.getByRole('dialog', { name: 'Nova publicação' })
+    await form.getByLabel('Título').fill(titulo)
+    await form.getByPlaceholder('Escreva o conteúdo da publicação em Markdown').fill('Texto.')
+    const capa = form.getByPlaceholder('https://...')
+    for (const ruim of [
+      'javascript:alert(1)',
+      'data:text/html,oi',
+      '//evil.example/x.png',
+      '/uploads/../api/x',
+      '/outra/pasta.png',
+      'capa.png',
+    ]) {
+      await capa.fill(ruim)
+      await form.getByRole('button', { name: 'Salvar' }).click()
+      await expect(form.getByText(/endereço completo da imagem/), ruim).toBeVisible()
+      await capa.fill('')
+      await expect(form.getByText(/endereço completo da imagem/)).toHaveCount(0)
+    }
+    await capa.fill('https://example.com/capa.png')
+    await form.getByRole('button', { name: 'Salvar' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Publicação criada.' })).toBeVisible()
+    const posts = await (await s.admin.ctx.get('/api/admin/blog')).json()
+    expect(posts.filter((p) => p.title === titulo).map((p) => p.image_url)).toEqual([
+      'https://example.com/capa.png',
+    ])
+  } finally {
+    const posts = await (await s.admin.ctx.get('/api/admin/blog')).json()
+    for (const p of posts) {
+      if (p.title === titulo) await s.admin.ctx.delete(`/api/admin/blog/${p.id}`)
+    }
     await s.dispose()
   }
 })

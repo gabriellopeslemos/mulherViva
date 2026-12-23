@@ -50,6 +50,16 @@ export const api = {
   upload: (path, formData, opts) => request(path, { ...opts, method: 'POST', body: formData }),
 }
 
+/** Endereço de imagem aceito no blog: URL http(s) ou o caminho devolvido pelo upload. */
+export function isMediaUrl(url) {
+  if (/^\/uploads\/[\w-]+\.\w+$/.test(url)) return true
+  try {
+    return /^https?:\/\//i.test(url) && Boolean(new URL(url).hostname)
+  } catch {
+    return false
+  }
+}
+
 export function resolveMediaUrl(url) {
   if (!url) return url
   return url.startsWith('/') ? `${BASE_URL}${url}` : url

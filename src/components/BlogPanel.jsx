@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { adminApi } from '../lib/adminSession'
-import { resolveMediaUrl } from '../lib/api'
+import { isMediaUrl, resolveMediaUrl } from '../lib/api'
 import { useToast } from '../lib/useToast'
 import Toast from './Toast'
 import { ConfirmDialog, Modal } from './agenda/Sheets'
@@ -68,6 +68,7 @@ function PostForm({ initial, onSubmit, onClose }) {
     status: initial?.status || 'draft',
   })
   const [error, setError] = useState(null)
+  const [coverError, setCoverError] = useState(false)
   const [saving, setSaving] = useState(false)
   const [uploadingCover, setUploadingCover] = useState(false)
   const [uploadingInline, setUploadingInline] = useState(false)
@@ -139,6 +140,7 @@ function PostForm({ initial, onSubmit, onClose }) {
     setUploadingCover(true)
     try {
       const url = await uploadFile(file)
+      setCoverError(false)
       setForm((f) => ({ ...f, image_url: url }))
     } catch (err) {
       setError(err.detail || 'Não foi possível enviar a imagem.')
@@ -162,8 +164,14 @@ function PostForm({ initial, onSubmit, onClose }) {
     }
   }
 
+  const coverUrl = form.image_url.trim()
+
   const submit = async (e) => {
     e.preventDefault()
+    if (coverUrl && !isMediaUrl(coverUrl)) {
+      setCoverError(true)
+      return
+    }
     setError(null)
     setSaving(true)
     try {
@@ -171,7 +179,7 @@ function PostForm({ initial, onSubmit, onClose }) {
         title: form.title.trim(),
         tag: form.tag.trim() || null,
         body: form.body.trim(),
-        image_url: form.image_url.trim() || null,
+        image_url: coverUrl || null,
         pinned: form.pinned,
         status: form.status,
       })
@@ -291,9 +299,14 @@ function PostForm({ initial, onSubmit, onClose }) {
           </span>
           <div className="bp-cover-row">
             <input
-              type="url"
+              type="text"
+              inputMode="url"
               value={form.image_url}
-              onChange={set('image_url')}
+              onChange={(e) => {
+                setCoverError(false)
+                set('image_url')(e)
+              }}
+              aria-invalid={coverError}
               placeholder="https://..."
             />
             <button
@@ -312,8 +325,13 @@ function PostForm({ initial, onSubmit, onClose }) {
               onChange={handleCoverUpload}
             />
           </div>
-          {form.image_url && (
-            <img className="bp-cover-preview" src={resolveMediaUrl(form.image_url)} alt="" />
+          {coverError && (
+            <p className="ag-form__error" role="alert">
+              Informe o endereço completo da imagem (https://…) ou envie um arquivo.
+            </p>
+          )}
+          {isMediaUrl(coverUrl) && (
+            <img className="bp-cover-preview" src={resolveMediaUrl(coverUrl)} alt="" />
           )}
         </label>
 
