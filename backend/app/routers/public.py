@@ -1,5 +1,4 @@
 import re
-import secrets
 from datetime import date as date_type
 from datetime import datetime, timedelta
 
@@ -7,7 +6,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..config import get_settings
 from ..database import get_db
 from ..models import Appointment, BlogPost, Specialty, WaitlistEntry
 from ..schemas import (
@@ -27,13 +25,11 @@ from ..schemas import (
     WaitlistIn,
     WaitlistOut,
 )
-from ..services import google_calendar, notifications, waitlist
-from ..services.settings import get_int_setting
-from ..services.slots import get_available_slots, has_overlap
+from ..services import appointments as lifecycle
+from ..services import notifications
+from ..services.slots import get_available_slots
 
 router = APIRouter(prefix="/api", tags=["public"])
-
-MAX_BOOKINGS_PER_CONTACT_PER_DAY = 3
 
 # "Quero reagendar": how many link re-sends one e-mail address may trigger per
 # hour. In-process only (resets on restart), which is enough to stop a form
@@ -56,36 +52,41 @@ def _recover_rate_limited(email: str, now: datetime) -> bool:
     return limited
 
 
-def _appt_snapshot(appointment: Appointment, specialty_name: str) -> dict:
-    return {
-        "client_name": appointment.client_name,
-        "client_email": appointment.client_email,
-        "client_phone": appointment.client_phone,
-        "date": appointment.date,
-        "start_time": appointment.start_time,
-        "end_time": appointment.end_time,
-        "type": appointment.type,
-        "specialty_name": specialty_name,
-        "token": appointment.token,
-        "is_first_visit": appointment.is_first_visit,
-        "reason": appointment.reason,
-        "notes": appointment.notes,
-    }
+_LIFECYCLE_ERRORS = {
+    lifecycle.SpecialtyNotFound: (404, "Especialidade nao encontrada"),
+    lifecycle.BookingLimitReached: (429, "Limite de agendamentos atingido para este contato"),
+    lifecycle.SlotUnavailable: (409, "Horario indisponivel"),
+    lifecycle.AlreadyCancelled: (409, "Consulta ja cancelada"),
+}
 
 
-def _cancellation_window_hours(db: Session) -> int:
-    return get_int_setting(
-        db,
-        "cancellation_window_hours",
-        get_settings().cancellation_window_hours,
+def _http_error(error: lifecycle.AppointmentError) -> HTTPException:
+    status_code, detail = _LIFECYCLE_ERRORS[type(error)]
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+def _window_closed_error(db: Session, action: str) -> HTTPException:
+    window = lifecycle.cancellation_window_hours(db)
+    return HTTPException(
+        status_code=422,
+        detail=f"{action} permitido ate {window}h antes da consulta. "
+        "Entre em contato conosco.",
     )
 
 
-def _can_modify(appointment: Appointment, window_hours: int) -> bool:
-    if appointment.status in ("cancelled", "completed", "no_show"):
-        return False
-    start_dt = datetime.combine(appointment.date, appointment.start_time)
-    return datetime.now() <= start_dt - timedelta(hours=window_hours)
+def _manage_out(db: Session, appointment: Appointment) -> ManageAppointmentOut:
+    specialty = db.get(Specialty, appointment.specialty_id)
+    return ManageAppointmentOut(
+        specialty_name=specialty.name if specialty else "",
+        date=appointment.date,
+        start_time=appointment.start_time,
+        end_time=appointment.end_time,
+        type=appointment.type,
+        status=appointment.status,
+        client_name=appointment.client_name,
+        can_modify=lifecycle.can_patient_modify(db, appointment),
+        cancellation_window_hours=lifecycle.cancellation_window_hours(db),
+    )
 
 
 @router.get("/specialties", response_model=list[SpecialtyOut])
@@ -123,71 +124,10 @@ def available_slots(
     "/bookings", response_model=AppointmentOut, status_code=status.HTTP_201_CREATED
 )
 def create_booking(body: BookingIn, db: Session = Depends(get_db)):
-    specialty = db.get(Specialty, body.specialty_id)
-    if specialty is None or not specialty.active:
-        raise HTTPException(status_code=404, detail="Especialidade nao encontrada")
-
-    # Anti-abuso: quantas consultas ativas este telefone já marcou hoje.
-    booked_today = db.scalar(
-        select(func.count(Appointment.id)).where(
-            Appointment.client_contact == body.client_phone,
-            Appointment.status.in_(("pending", "confirmed")),
-            func.date(Appointment.created_at) == datetime.utcnow().date(),
-        )
-    )
-    if booked_today >= MAX_BOOKINGS_PER_CONTACT_PER_DAY:
-        raise HTTPException(
-            status_code=429,
-            detail="Limite de agendamentos atingido para este contato",
-        )
-
-    day_slots = get_available_slots(db, specialty, body.date, body.date).get(
-        body.date, []
-    )
-    slot = next(
-        ((s, e) for s, e, loc in day_slots if s == body.start and loc == body.type),
-        None,
-    )
-    if slot is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Horario indisponivel",
-        )
-    start, end = slot
-
-    if has_overlap(db, body.date, start, end):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="Horario indisponivel"
-        )
-
-    # Marcou, está confirmada: não há etapa de aprovação pela equipe.
-    appointment = Appointment(
-        specialty_id=specialty.id,
-        date=body.date,
-        start_time=start,
-        end_time=end,
-        client_name=body.client_name,
-        client_contact=body.client_phone,
-        client_email=body.client_email,
-        client_phone=body.client_phone,
-        type=body.type,
-        status="confirmed",
-        notes=body.notes,
-        reason=body.reason,
-        is_first_visit=body.is_first_visit,
-        token=secrets.token_urlsafe(24),
-        source="public",
-    )
-    db.add(appointment)
-    db.commit()
-    db.refresh(appointment)
-    google_calendar.schedule_sync(appointment.id)
-
-    snapshot = _appt_snapshot(appointment, specialty.name)
-    notifications.notify_booking_confirmed(snapshot)
-    notifications.notify_internal_new_booking(snapshot)
-
-    return appointment
+    try:
+        return lifecycle.book(db, **body.model_dump())
+    except lifecycle.AppointmentError as error:
+        raise _http_error(error) from error
 
 
 def _load_by_token(db: Session, token: str) -> Appointment:
@@ -199,56 +139,19 @@ def _load_by_token(db: Session, token: str) -> Appointment:
 
 @router.get("/bookings/manage/{token}", response_model=ManageAppointmentOut)
 def get_managed_booking(token: str, db: Session = Depends(get_db)):
-    appointment = _load_by_token(db, token)
-    specialty = db.get(Specialty, appointment.specialty_id)
-    window = _cancellation_window_hours(db)
-    return ManageAppointmentOut(
-        specialty_name=specialty.name if specialty else "",
-        date=appointment.date,
-        start_time=appointment.start_time,
-        end_time=appointment.end_time,
-        type=appointment.type,
-        status=appointment.status,
-        client_name=appointment.client_name,
-        can_modify=_can_modify(appointment, window),
-        cancellation_window_hours=window,
-    )
+    return _manage_out(db, _load_by_token(db, token))
 
 
 @router.post("/bookings/manage/{token}/cancel", response_model=ManageAppointmentOut)
 def cancel_managed_booking(token: str, db: Session = Depends(get_db)):
     appointment = _load_by_token(db, token)
-    window = _cancellation_window_hours(db)
-    if appointment.status == "cancelled":
-        raise HTTPException(status_code=409, detail="Consulta ja cancelada")
-    if not _can_modify(appointment, window):
-        raise HTTPException(
-            status_code=422,
-            detail=f"Cancelamento permitido ate {window}h antes da consulta. "
-            "Entre em contato conosco.",
-        )
-    appointment.status = "cancelled"
-    db.commit()
-    db.refresh(appointment)
-    google_calendar.schedule_sync(appointment.id)
-
-    specialty = db.get(Specialty, appointment.specialty_id)
-    notifications.notify_booking_cancelled(
-        _appt_snapshot(appointment, specialty.name if specialty else "")
-    )
-    waitlist.notify_next(db, appointment.specialty_id, appointment.date)
-
-    return ManageAppointmentOut(
-        specialty_name=specialty.name if specialty else "",
-        date=appointment.date,
-        start_time=appointment.start_time,
-        end_time=appointment.end_time,
-        type=appointment.type,
-        status=appointment.status,
-        client_name=appointment.client_name,
-        can_modify=False,
-        cancellation_window_hours=window,
-    )
+    try:
+        lifecycle.cancel_by_patient(db, appointment)
+    except lifecycle.ModificationWindowClosed as error:
+        raise _window_closed_error(db, "Cancelamento") from error
+    except lifecycle.AppointmentError as error:
+        raise _http_error(error) from error
+    return _manage_out(db, appointment)
 
 
 @router.get("/bookings/manage/{token}/slots", response_model=SlotsResponse)
@@ -283,55 +186,13 @@ def reschedule_managed_booking(
     token: str, body: RescheduleIn, db: Session = Depends(get_db)
 ):
     appointment = _load_by_token(db, token)
-    window = _cancellation_window_hours(db)
-    if not _can_modify(appointment, window):
-        raise HTTPException(
-            status_code=422,
-            detail=f"Reagendamento permitido ate {window}h antes da consulta. "
-            "Entre em contato conosco.",
-        )
-    specialty = db.get(Specialty, appointment.specialty_id)
-    if specialty is None or not specialty.active:
-        raise HTTPException(status_code=404, detail="Especialidade nao encontrada")
-
-    day_slots = get_available_slots(
-        db, specialty, body.date, body.date, exclude_appointment_id=appointment.id
-    ).get(body.date, [])
-    slot = next(
-        ((s, e) for s, e, loc in day_slots if s == body.start and loc == appointment.type),
-        None,
-    )
-    if slot is None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Horario indisponivel")
-    start, end = slot
-    if has_overlap(db, body.date, start, end, exclude_id=appointment.id):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Horario indisponivel")
-
-    freed_date = appointment.date
-    appointment.date = body.date
-    appointment.start_time = start
-    appointment.end_time = end
-    db.commit()
-    db.refresh(appointment)
-    google_calendar.schedule_sync(appointment.id)
-
-    snapshot = _appt_snapshot(appointment, specialty.name)
-    if appointment.status == "confirmed":
-        notifications.notify_booking_confirmed(snapshot)
-    # the previously held slot may interest the waitlist
-    waitlist.notify_next(db, appointment.specialty_id, freed_date)
-
-    return ManageAppointmentOut(
-        specialty_name=specialty.name,
-        date=appointment.date,
-        start_time=appointment.start_time,
-        end_time=appointment.end_time,
-        type=appointment.type,
-        status=appointment.status,
-        client_name=appointment.client_name,
-        can_modify=_can_modify(appointment, window),
-        cancellation_window_hours=window,
-    )
+    try:
+        lifecycle.reschedule_by_patient(db, appointment, body.date, body.start)
+    except lifecycle.ModificationWindowClosed as error:
+        raise _window_closed_error(db, "Reagendamento") from error
+    except lifecycle.AppointmentError as error:
+        raise _http_error(error) from error
+    return _manage_out(db, appointment)
 
 
 @router.post("/bookings/recover", response_model=RecoverBookingOut)
@@ -358,14 +219,10 @@ def recover_booking_links(body: RecoverBookingIn, db: Session = Depends(get_db))
     ).all()
 
     if appointments:
-        snapshots = []
-        for appointment in appointments:
-            specialty = db.get(Specialty, appointment.specialty_id)
-            snapshots.append(
-                _appt_snapshot(appointment, specialty.name if specialty else "")
-            )
         notifications.notify_booking_links(
-            appointments[0].client_email, appointments[0].client_name, snapshots
+            appointments[0].client_email,
+            appointments[0].client_name,
+            [lifecycle.snapshot(db, appointment) for appointment in appointments],
         )
 
     return RecoverBookingOut(message=RECOVER_MESSAGE)

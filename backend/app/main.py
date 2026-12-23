@@ -20,6 +20,7 @@ from .database import SessionLocal
 from .routers import admin, auth, google_calendar, public
 from .routers.admin import UPLOADS_DIR
 from .seed import seed
+from .services.appointments import send_due_reminders
 from .services.instagram import sync_instagram
 
 logger = logging.getLogger(__name__)
@@ -48,50 +49,8 @@ async def _instagram_sync_loop() -> None:
 
 
 def _send_due_reminders() -> int:
-    """Send a 24h reminder for tomorrow's confirmed appointments (once each)."""
-    from datetime import date, timedelta
-
-    from sqlalchemy import select
-
-    from .models import Appointment, Specialty, utcnow
-    from .services import notifications
-
-    tomorrow = date.today() + timedelta(days=1)
-    sent = 0
     with SessionLocal() as db:
-        appointments = list(
-            db.scalars(
-                select(Appointment).where(
-                    Appointment.date == tomorrow,
-                    Appointment.status == "confirmed",
-                    Appointment.reminder_sent_at.is_(None),
-                    Appointment.client_email.is_not(None),
-                )
-            )
-        )
-        for appt in appointments:
-            specialty = db.get(Specialty, appt.specialty_id)
-            delivered = notifications.notify_reminder(
-                {
-                    "client_name": appt.client_name,
-                    "client_email": appt.client_email,
-                    "date": appt.date,
-                    "start_time": appt.start_time,
-                    "end_time": appt.end_time,
-                    "type": appt.type,
-                    "specialty_name": specialty.name if specialty else "",
-                    "token": appt.token,
-                }
-            )
-            # Only flag as reminded once the e-mail actually went out, so a
-            # transient SMTP failure is retried on the next loop instead of
-            # silently dropping the reminder.
-            if delivered:
-                appt.reminder_sent_at = utcnow()
-                sent += 1
-        if sent:
-            db.commit()
-    return sent
+        return send_due_reminders(db)
 
 
 async def _reminder_loop() -> None:

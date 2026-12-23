@@ -1,5 +1,4 @@
 import io
-import secrets
 import uuid
 from datetime import date as date_type
 from pathlib import Path
@@ -47,14 +46,13 @@ from ..schemas import (
     UploadOut,
     WaitlistOut,
 )
+from ..services import appointments as lifecycle
 from ..services import email as email_service
-from ..services import google_calendar, notifications, waitlist
 from ..services.instagram import sync_instagram
 from ..services.settings import get_int_setting, set_setting
 from ..services.slots import (
     find_orphaned_appointments,
     find_rule_conflicts,
-    has_overlap,
     prefill_source,
 )
 from .public import _excerpt
@@ -77,18 +75,17 @@ _MAX_UPLOAD_DIMENSION = 1600
 _WEBP_QUALITY = 82
 
 
-def _appt_snapshot(db: Session, appointment: Appointment) -> dict:
-    specialty = db.get(Specialty, appointment.specialty_id)
-    return {
-        "client_name": appointment.client_name,
-        "client_email": appointment.client_email,
-        "date": appointment.date,
-        "start_time": appointment.start_time,
-        "end_time": appointment.end_time,
-        "type": appointment.type,
-        "specialty_name": specialty.name if specialty else "",
-        "token": appointment.token,
-    }
+_LIFECYCLE_ERRORS = {
+    lifecycle.SpecialtyNotFound: (404, "Especialidade nao encontrado(a)"),
+    lifecycle.InvalidTimeRange: (422, "Horario final deve ser apos o inicial"),
+    lifecycle.TimeConflict: (409, "Conflito com outra consulta neste horario"),
+}
+
+
+def _http_error(error: lifecycle.AppointmentError) -> HTTPException:
+    status_code, detail = _LIFECYCLE_ERRORS[type(error)]
+    return HTTPException(status_code=status_code, detail=detail)
+
 
 router = APIRouter(
     prefix="/api/admin",
@@ -139,40 +136,12 @@ def list_appointments(
     "/appointments", response_model=AppointmentOut, status_code=status.HTTP_201_CREATED
 )
 def create_appointment(body: AppointmentIn, db: Session = Depends(get_db)):
-    _get_or_404(db, Specialty, body.specialty_id, "Especialidade")
-    if body.end_time <= body.start_time:
-        raise HTTPException(status_code=422, detail="Horario final deve ser apos o inicial")
-    if not body.force and has_overlap(db, body.date, body.start_time, body.end_time):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Conflito com outra consulta neste horario",
+    try:
+        return lifecycle.create_by_admin(
+            db, body.model_dump(exclude={"force"}), force=body.force
         )
-    appointment = Appointment(
-        specialty_id=body.specialty_id,
-        date=body.date,
-        start_time=body.start_time,
-        end_time=body.end_time,
-        client_name=body.client_name,
-        client_contact=body.client_contact,
-        client_email=body.client_email,
-        client_phone=body.client_phone,
-        type=body.type,
-        status=body.status,
-        notes=body.notes,
-        reason=body.reason,
-        is_first_visit=body.is_first_visit,
-        token=secrets.token_urlsafe(24),
-        source="admin",
-    )
-    db.add(appointment)
-    db.commit()
-    db.refresh(appointment)
-    google_calendar.schedule_sync(appointment.id)
-    if appointment.client_email and appointment.status == "confirmed":
-        notifications.notify_status_change(
-            _appt_snapshot(db, appointment), appointment.status
-        )
-    return appointment
+    except lifecycle.AppointmentError as error:
+        raise _http_error(error) from error
 
 
 @router.patch("/appointments/{appointment_id}", response_model=AppointmentOut)
@@ -180,70 +149,22 @@ def update_appointment(
     appointment_id: int, body: AppointmentUpdate, db: Session = Depends(get_db)
 ):
     appointment = _get_or_404(db, Appointment, appointment_id, "Consulta")
-    previous_status = appointment.status
-    previous_schedule = (appointment.date, appointment.start_time, appointment.end_time)
-    data = body.model_dump(exclude_unset=True, exclude={"force", "notify_email"})
-    if "specialty_id" in data:
-        _get_or_404(db, Specialty, data["specialty_id"], "Especialidade")
-    for field, value in data.items():
-        setattr(appointment, field, value)
-    if appointment.end_time <= appointment.start_time:
-        raise HTTPException(status_code=422, detail="Horario final deve ser apos o inicial")
-    time_changed = {"date", "start_time", "end_time", "status"} & data.keys()
-    if (
-        time_changed
-        and appointment.status != "cancelled"
-        and not body.force
-        and has_overlap(
+    try:
+        lifecycle.edit_by_admin(
             db,
-            appointment.date,
-            appointment.start_time,
-            appointment.end_time,
-            exclude_id=appointment.id,
+            appointment,
+            body.model_dump(exclude_unset=True, exclude={"force", "notify_email"}),
+            force=body.force,
+            notify_email=body.notify_email,
         )
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Conflito com outra consulta neste horario",
-        )
-    db.commit()
-    db.refresh(appointment)
-    google_calendar.schedule_sync(appointment.id)
-    status_changed = appointment.status != previous_status
-    schedule_changed = (
-        appointment.date,
-        appointment.start_time,
-        appointment.end_time,
-    ) != previous_schedule
-    if (
-        body.notify_email
-        and appointment.client_email
-        and status_changed
-        and appointment.status in ("confirmed", "cancelled")
-    ):
-        notifications.notify_status_change(
-            _appt_snapshot(db, appointment), appointment.status
-        )
-    elif (
-        body.notify_email
-        and appointment.client_email
-        and schedule_changed
-        and not status_changed
-        and appointment.status not in ("cancelled",)
-    ):
-        notifications.notify_booking_rescheduled(_appt_snapshot(db, appointment))
-    if appointment.status == "cancelled" and previous_status != "cancelled":
-        waitlist.notify_next(db, appointment.specialty_id, appointment.date)
+    except lifecycle.AppointmentError as error:
+        raise _http_error(error) from error
     return appointment
 
 
 @router.delete("/appointments/{appointment_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_appointment(appointment_id: int, db: Session = Depends(get_db)):
-    appointment = _get_or_404(db, Appointment, appointment_id, "Consulta")
-    event_id = appointment.google_event_id
-    db.delete(appointment)
-    db.commit()
-    google_calendar.schedule_event_delete(event_id)
+    lifecycle.delete(db, _get_or_404(db, Appointment, appointment_id, "Consulta"))
 
 
 # ---- availability rules ----
