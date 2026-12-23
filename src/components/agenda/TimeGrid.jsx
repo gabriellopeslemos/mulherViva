@@ -13,8 +13,8 @@ import {
   mergeIntervals,
   rulesForDate,
   startOfToday,
-  STATUS_LABELS,
 } from './utils'
+import { statusLabel } from '../../lib/appointmentLabels'
 
 export const HOUR_H = 64
 const SNAP_MIN = 15
@@ -371,7 +371,7 @@ export default function TimeGrid({
                           if (suppressClickRef.current) return
                           onApptTap(appt)
                         }}
-                        title={`${appt.client_name} · ${fmtTime(appt.start_time)}–${fmtTime(appt.end_time)} · ${STATUS_LABELS[appt.status]}`}
+                        title={`${appt.client_name} · ${fmtTime(appt.start_time)}–${fmtTime(appt.end_time)} · ${statusLabel(appt.status)}`}
                       >
                         <span className="ag-appt__time">
                           {fmtTime(appt.start_time)} – {fmtTime(appt.end_time)}

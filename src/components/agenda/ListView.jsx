@@ -1,17 +1,6 @@
 import { useMemo, useState } from 'react'
+import { MODALITIES, modalityLabel, statusLabel } from '../../lib/appointmentLabels'
 import { fmtDayLabel } from './utils'
-
-const MODALITY_LABELS = {
-  online: 'Online',
-  presencial_bsb: 'Presencial — Brasília',
-  presencial_rj: 'Presencial — Rio de Janeiro',
-}
-
-const STATUS_LABELS = {
-  pending: 'Aguardando',
-  confirmed: 'Confirmada',
-  cancelled: 'Cancelada',
-}
 
 const STATUS_FILTERS = [
   ['all', 'Todas'],
@@ -90,7 +79,7 @@ export default function ListView({
           </div>
           <div className="ag-list__controls">
             <div className="ag-segment" role="radiogroup" aria-label="Modalidade">
-              {[['all', 'Todas'], ...Object.entries(MODALITY_LABELS)].map(([value, label]) => (
+              {[['all', { label: 'Todas' }], ...Object.entries(MODALITIES)].map(([value, { label }]) => (
                 <button
                   key={value}
                   type="button"
@@ -151,10 +140,10 @@ export default function ListView({
                       {spec && <small>{spec.name}</small>}
                     </span>
                     <span className={`ag-badge ag-badge--type`}>
-                      {MODALITY_LABELS[a.type] || a.type}
+                      {modalityLabel(a.type)}
                     </span>
                     <span className={`ag-badge ag-badge--${a.status}`}>
-                      {STATUS_LABELS[a.status] || a.status}
+                      {statusLabel(a.status)}
                     </span>
                   </button>
                   <div className="ag-list__actions">
