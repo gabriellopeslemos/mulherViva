@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { GoogleLogin, GoogleOAuthProvider } from '@react-oauth/google'
-import { api, setToken } from '../lib/api'
+import { loginForDev, loginWithGoogle } from '../lib/adminSession'
 
 const T = {
   surface: 'var(--surface)',
@@ -20,7 +20,7 @@ const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID
 // import.meta.env.DEV garante que o botao de bypass nunca entra no build de producao.
 const DEV_BYPASS = import.meta.env.DEV && import.meta.env.VITE_DEV_AUTH_BYPASS === 'true'
 
-export default function AdminLogin({ onSuccess, onClose }) {
+export default function AdminLogin({ onClose }) {
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(false)
 
@@ -28,9 +28,7 @@ export default function AdminLogin({ onSuccess, onClose }) {
     setError(null)
     setLoading(true)
     try {
-      const data = await api.post('/api/auth/google', { credential: response.credential })
-      setToken(data.access_token)
-      onSuccess()
+      await loginWithGoogle(response.credential)
     } catch (err) {
       if (err.status === 403) {
         setError('Este e-mail não tem acesso ao painel')
@@ -48,9 +46,7 @@ export default function AdminLogin({ onSuccess, onClose }) {
     setError(null)
     setLoading(true)
     try {
-      const data = await api.post('/api/auth/dev-login')
-      setToken(data.access_token)
-      onSuccess()
+      await loginForDev()
     } catch (err) {
       if (err.status === 404) {
         setError('Bypass desativado no backend (DEV_AUTH_BYPASS)')

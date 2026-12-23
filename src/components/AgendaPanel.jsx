@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api } from '../lib/api'
+import { adminApi } from '../lib/adminSession'
+import { useToast } from '../lib/useToast'
+import Toast from './Toast'
 import TimeGrid from './agenda/TimeGrid'
 import ListView from './agenda/ListView'
 import MonthGrid from './agenda/MonthGrid'
@@ -39,7 +41,7 @@ function useMediaQuery(query) {
   return matches
 }
 
-export default function AgendaPanel({ onClose, onAuthExpired }) {
+export default function AgendaPanel({ onClose }) {
   const isMobile = useMediaQuery('(max-width: 760px)')
   const [viewChoice, setView] = useState('week')
   const view = isMobile && viewChoice === 'week' ? 'day' : viewChoice
@@ -57,7 +59,7 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const [conflictMove, setConflictMove] = useState(null)
   const [notifyOnCancel, setNotifyOnCancel] = useState(true)
   const [busy, setBusy] = useState(false)
-  const [toast, setToast] = useState(null)
+  const [toast, showToast] = useToast()
   const [loadError, setLoadError] = useState(null)
   const [reloadTick, setReloadTick] = useState(0)
   const [gcal, setGcal] = useState(null)
@@ -84,45 +86,29 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
     }
   }, [])
 
-  const showToast = useCallback((message, kind = 'ok') => {
-    setToast({ message, kind })
-    window.setTimeout(() => setToast(null), 3500)
-  }, [])
-
-  const guard = useCallback(
-    (err) => {
-      if (err?.status === 401) {
-        onAuthExpired()
-        return true
-      }
-      return false
-    },
-    [onAuthExpired],
-  )
-
   // Static data: specialties + vigências and their weekly rules.
   useEffect(() => {
     Promise.all([
-      api.get('/api/admin/specialties', { auth: true }),
-      api.get('/api/admin/availability/periods', { auth: true }),
-      api.get('/api/admin/availability/rules', { auth: true }),
+      adminApi.get('/api/admin/specialties'),
+      adminApi.get('/api/admin/availability/periods'),
+      adminApi.get('/api/admin/availability/rules'),
     ])
       .then(([specs, periodList, ruleList]) => {
         setSpecialties(specs.filter((s) => s.active))
         setPeriods(periodList)
         setRules(ruleList)
       })
-      .catch((err) => {
-        if (!guard(err)) setLoadError('Não foi possível carregar a agenda.')
+      .catch(() => {
+        setLoadError('Não foi possível carregar a agenda.')
       })
-  }, [guard])
+  }, [])
 
   const refreshGcalStatus = useCallback(() => {
-    api
-      .get('/api/admin/google-calendar/status', { auth: true })
+    adminApi
+      .get('/api/admin/google-calendar/status')
       .then(setGcal)
-      .catch((err) => guard(err))
-  }, [guard])
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     refreshGcalStatus()
@@ -136,10 +122,8 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
     let alive = true
     const [from, to] = [days[0], days[days.length - 1]]
     Promise.all([
-      api.get(`/api/admin/appointments?date_from=${from}&date_to=${to}`, { auth: true }),
-      api.get(`/api/admin/availability/overrides?date_from=${from}&date_to=${to}`, {
-        auth: true,
-      }),
+      adminApi.get(`/api/admin/appointments?date_from=${from}&date_to=${to}`),
+      adminApi.get(`/api/admin/availability/overrides?date_from=${from}&date_to=${to}`),
     ])
       .then(([appts, ovs]) => {
         if (!alive) return
@@ -147,14 +131,14 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
         setOverrides(ovs)
         setLoadError(null)
       })
-      .catch((err) => {
-        if (alive && !guard(err)) setLoadError('Não foi possível carregar a agenda.')
+      .catch(() => {
+        if (alive) setLoadError('Não foi possível carregar a agenda.')
       })
     return () => {
       alive = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rangeKey, guard, reloadTick])
+  }, [rangeKey, reloadTick])
 
   const refresh = useCallback(() => setReloadTick((t) => t + 1), [])
 
@@ -194,16 +178,13 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
         list.map((a) => (a.id === appt.id ? { ...a, ...payload } : a)),
       )
       try {
-        const updated = await api.patch(`/api/admin/appointments/${appt.id}`, payload, {
-          auth: true,
-        })
+        const updated = await adminApi.patch(`/api/admin/appointments/${appt.id}`, payload)
         setAppointments((list) => list.map((a) => (a.id === appt.id ? updated : a)))
         showToast(
           `Consulta de ${appt.client_name} movida para ${fmtDayLabel(newDate)}, ${fmtMin(newStartMin)}.`,
         )
       } catch (err) {
         setAppointments(prev)
-        if (guard(err)) return
         if (err.status === 409 && !force) {
           setConflictMove({ appt, newDate, newStartMin })
         } else {
@@ -211,16 +192,15 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
         }
       }
     },
-    [appointments, guard, showToast],
+    [appointments, showToast],
   )
 
   const setApptStatus = async (appt, status, notifyEmail = true) => {
     setBusy(true)
     try {
-      const updated = await api.patch(
+      const updated = await adminApi.patch(
         `/api/admin/appointments/${appt.id}`,
         { status, notify_email: notifyEmail },
-        { auth: true },
       )
       setAppointments((list) => list.map((a) => (a.id === appt.id ? updated : a)))
       setModal(null)
@@ -228,7 +208,7 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
         status === 'confirmed' ? 'Consulta confirmada.' : 'Consulta marcada como cancelada.',
       )
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível atualizar.', 'error')
+      showToast(err.detail || 'Não foi possível atualizar.', 'error')
     } finally {
       setBusy(false)
     }
@@ -237,65 +217,53 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const deleteAppt = async (appt) => {
     setBusy(true)
     try {
-      await api.delete(`/api/admin/appointments/${appt.id}`, { auth: true })
+      await adminApi.delete(`/api/admin/appointments/${appt.id}`)
       setAppointments((list) => list.filter((a) => a.id !== appt.id))
       setModal(null)
       showToast('Consulta excluída.')
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível excluir.', 'error')
+      showToast(err.detail || 'Não foi possível excluir.', 'error')
     } finally {
       setBusy(false)
     }
   }
 
   const submitAppt = async (payload, existingId) => {
-    try {
-      if (existingId) {
-        const updated = await api.patch(
-          `/api/admin/appointments/${existingId}`,
-          payload,
-          { auth: true },
-        )
-        setAppointments((list) => list.map((a) => (a.id === existingId ? updated : a)))
-        showToast('Consulta atualizada.')
-      } else {
-        const { notify_email: _notifyEmail, ...createPayload } = payload
-        const created = await api.post('/api/admin/appointments', createPayload, { auth: true })
-        if (days.includes(created.date)) setAppointments((list) => [...list, created])
-        showToast('Consulta criada.')
-      }
-      setModal(null)
-      refresh()
-    } catch (err) {
-      if (guard(err)) return
-      throw err
+    if (existingId) {
+      const updated = await adminApi.patch(
+        `/api/admin/appointments/${existingId}`,
+        payload,
+      )
+      setAppointments((list) => list.map((a) => (a.id === existingId ? updated : a)))
+      showToast('Consulta atualizada.')
+    } else {
+      const createPayload = { ...payload }
+      delete createPayload.notify_email
+      const created = await adminApi.post('/api/admin/appointments', createPayload)
+      if (days.includes(created.date)) setAppointments((list) => [...list, created])
+      showToast('Consulta criada.')
     }
+    setModal(null)
+    refresh()
   }
 
   const submitOverride = async (payload) => {
-    try {
-      const created = await api.post('/api/admin/availability/overrides', payload, {
-        auth: true,
-      })
-      if (days.includes(created.date)) setOverrides((list) => [...list, created])
-      setModal(null)
-      showToast(payload.kind === 'block' ? 'Horário bloqueado.' : 'Horário extra aberto.')
-      refresh()
-    } catch (err) {
-      if (guard(err)) return
-      throw err
-    }
+    const created = await adminApi.post('/api/admin/availability/overrides', payload)
+    if (days.includes(created.date)) setOverrides((list) => [...list, created])
+    setModal(null)
+    showToast(payload.kind === 'block' ? 'Horário bloqueado.' : 'Horário extra aberto.')
+    refresh()
   }
 
   const deleteOverride = async (ov) => {
     setBusy(true)
     try {
-      await api.delete(`/api/admin/availability/overrides/${ov.id}`, { auth: true })
+      await adminApi.delete(`/api/admin/availability/overrides/${ov.id}`)
       setOverrides((list) => list.filter((o) => o.id !== ov.id))
       setModal(null)
       showToast(ov.kind === 'block' ? 'Bloqueio removido.' : 'Horário extra removido.')
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível remover.', 'error')
+      showToast(err.detail || 'Não foi possível remover.', 'error')
     } finally {
       setBusy(false)
     }
@@ -305,7 +273,6 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   // outside the effective schedule — ask, then `retry` with force; any other
   // error is reported as a toast.
   const handleScheduleError = (err, retry, fallback) => {
-    if (guard(err)) return
     if (err.status === 409 && err.payload && typeof err.payload === 'object') {
       setModal({ type: 'confirm-schedule-orphans', warning: err.payload, retry })
     } else {
@@ -315,8 +282,8 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
 
   const reloadSchedule = async () => {
     const [periodList, ruleList] = await Promise.all([
-      api.get('/api/admin/availability/periods', { auth: true }),
-      api.get('/api/admin/availability/rules', { auth: true }),
+      adminApi.get('/api/admin/availability/periods'),
+      adminApi.get('/api/admin/availability/rules'),
     ])
     setPeriods(periodList)
     setRules(ruleList)
@@ -326,10 +293,9 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const createPeriod = async (payload, force = false) => {
     setBusy(true)
     try {
-      const created = await api.post(
+      const created = await adminApi.post(
         '/api/admin/availability/periods',
         { ...payload, force },
-        { auth: true },
       )
       await reloadSchedule()
       setSchedulePeriodId(created.id)
@@ -349,10 +315,9 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const updatePeriod = async (period, patch, force = false) => {
     setBusy(true)
     try {
-      const updated = await api.patch(
+      const updated = await adminApi.patch(
         `/api/admin/availability/periods/${period.id}`,
         { ...patch, force },
-        { auth: true },
       )
       setPeriods((list) => list.map((p) => (p.id === period.id ? updated : p)))
       setModal({ type: 'schedules' })
@@ -371,13 +336,13 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const deletePeriod = async (period) => {
     setBusy(true)
     try {
-      await api.delete(`/api/admin/availability/periods/${period.id}`, { auth: true })
+      await adminApi.delete(`/api/admin/availability/periods/${period.id}`)
       setPeriods((list) => list.filter((p) => p.id !== period.id))
       setRules((list) => list.filter((r) => r.period_id !== period.id))
       setSchedulePeriodId(null)
       showToast('Janela de horário excluída.')
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível excluir.', 'error')
+      showToast(err.detail || 'Não foi possível excluir.', 'error')
     } finally {
       setModal({ type: 'schedules' })
       setBusy(false)
@@ -409,7 +374,7 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
     const model = dayRules[dayRules.length - 1] || periodRules[periodRules.length - 1]
     setBusy(true)
     try {
-      const created = await api.post(
+      const created = await adminApi.post(
         '/api/admin/availability/rules',
         {
           period_id: periodId,
@@ -419,12 +384,10 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
           location: model?.location || 'presencial_bsb',
           also_online: model?.also_online || false,
           active: true,
-        },
-        { auth: true },
-      )
+        })
       setRules((list) => [...list, created])
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível adicionar o horário.', 'error')
+      showToast(err.detail || 'Não foi possível adicionar o horário.', 'error')
     } finally {
       setBusy(false)
     }
@@ -433,12 +396,12 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const deleteSchedule = async (rule) => {
     setBusy(true)
     try {
-      await api.delete(`/api/admin/availability/rules/${rule.id}`, { auth: true })
+      await adminApi.delete(`/api/admin/availability/rules/${rule.id}`)
       setRules((list) => list.filter((r) => r.id !== rule.id))
       setModal({ type: 'schedules' })
       showToast('Programação excluída.')
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível excluir.', 'error')
+      showToast(err.detail || 'Não foi possível excluir.', 'error')
     } finally {
       setBusy(false)
     }
@@ -448,10 +411,9 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
   const updateScheduleRule = async (rule, patch, force = false) => {
     setBusy(true)
     try {
-      const updated = await api.patch(
+      const updated = await adminApi.patch(
         `/api/admin/availability/rules/${rule.id}`,
         { ...patch, force },
-        { auth: true },
       )
       setRules((list) => list.map((r) => (r.id === rule.id ? updated : r)))
       setModal({ type: 'schedules' })
@@ -479,7 +441,7 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
         for (const r of sourceRules) {
           try {
             created.push(
-              await api.post(
+              await adminApi.post(
                 '/api/admin/availability/rules',
                 {
                   period_id: r.period_id,
@@ -489,12 +451,9 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
                   location: r.location,
                   also_online: r.also_online,
                   active: true,
-                },
-                { auth: true },
-              ),
+                }),
             )
-          } catch (err) {
-            if (guard(err)) return
+          } catch {
             failed += 1
           }
         }
@@ -518,13 +477,13 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
     let removed = 0
     try {
       for (const r of dayRules) {
-        await api.delete(`/api/admin/availability/rules/${r.id}`, { auth: true })
+        await adminApi.delete(`/api/admin/availability/rules/${r.id}`)
         removed += 1
         setRules((list) => list.filter((x) => x.id !== r.id))
       }
       showToast('Dia desativado.')
     } catch (err) {
-      if (!guard(err)) {
+      {
         showToast(
           err.detail || `Não foi possível remover tudo (${removed} de ${dayRules.length}).`,
           'error',
@@ -583,25 +542,23 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
 
   const connectGoogleCalendar = async () => {
     try {
-      const { auth_url } = await api.post('/api/admin/google-calendar/connect', null, {
-        auth: true,
-      })
+      const { auth_url } = await adminApi.post('/api/admin/google-calendar/connect', null)
       window.open(auth_url, '_blank', 'noopener')
       showToast('Conclua a autorização na nova aba.')
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível conectar.', 'error')
+      showToast(err.detail || 'Não foi possível conectar.', 'error')
     }
   }
 
   const disconnectGoogleCalendar = async () => {
     setBusy(true)
     try {
-      await api.delete('/api/admin/google-calendar/connection', { auth: true })
+      await adminApi.delete('/api/admin/google-calendar/connection')
       setModal(null)
       refreshGcalStatus()
       showToast('Google Agenda desconectada.')
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível desconectar.', 'error')
+      showToast(err.detail || 'Não foi possível desconectar.', 'error')
     } finally {
       setBusy(false)
     }
@@ -1028,11 +985,7 @@ export default function AgendaPanel({ onClose, onAuthExpired }) {
         />
       )}
 
-      {toast && (
-        <div className={`ag-toast ag-toast--${toast.kind}`} role="status" aria-live="polite">
-          {toast.message}
-        </div>
-      )}
+      <Toast toast={toast} />
     </div>
   )
 }

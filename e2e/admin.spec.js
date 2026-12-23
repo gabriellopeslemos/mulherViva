@@ -1135,3 +1135,170 @@ test('31. blog admin: publicado aparece em /blog, rascunho não; publicar e arqu
 // Ao criar o botão, trocar `test.fixme` por `test` e validar: clicar em "Sair"
 // remove `mv_admin_token`, fecha o painel e o próximo "Login" pede autenticação.
 test.fixme('32. logout limpa o token e bloqueia o admin (sem botão de sair na UI)', async () => {})
+
+// =====================================================================
+// utilidades das regressões do painel
+// =====================================================================
+
+const EXPIRED = 'Área administrativa'
+
+/** Hub -> Blog, a partir da landing. */
+async function openBlogPanel(page) {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Login' }).click()
+  await page
+    .getByRole('dialog', { name: 'Painel administrativo' })
+    .getByRole('button', { name: /Blog/ })
+    .click()
+  const blog = page.getByRole('dialog', { name: 'Publicações do blog' })
+  await expect(blog).toBeVisible()
+  await expect(blog.locator('.ag-topbar__title span')).toHaveText(/publicação/)
+  return blog
+}
+
+async function createPost(admin, data) {
+  const res = await admin.post('/api/admin/blog', {
+    data: { body: 'Texto do post.', status: 'published', ...data },
+  })
+  expect(res.status()).toBe(201)
+  return res.json()
+}
+
+/** Troca o token guardado por um vencido: a próxima chamada recebe um 401 real. */
+async function expireToken(page) {
+  await page.evaluate(([k, v]) => window.localStorage.setItem(k, v), [
+    TOKEN_KEY,
+    signJwt({ expInSeconds: -60 }),
+  ])
+}
+
+async function expectLoginScreen(page) {
+  await expect(page.getByRole('heading', { name: EXPIRED })).toBeVisible()
+  await expect(page.locator('.ag-root, .bp-root, .hub-root')).toHaveCount(0)
+  expect(await page.evaluate((k) => window.localStorage.getItem(k), TOKEN_KEY)).toBeNull()
+}
+
+const PNG_1PX = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64',
+)
+const pngFile = { name: 'capa.png', mimeType: 'image/png', buffer: PNG_1PX }
+
+// =====================================================================
+// 33. Sessão: o painel não depende da renderização da landing
+// =====================================================================
+
+test('33. com o carrossel girando, agenda e blog abertos não refazem os carregamentos', async ({ page }) => {
+  test.setTimeout(90_000)
+  const s = await setupAdmin(page)
+  // O padrão da suíte (reduce) desliga o carrossel, que é o gatilho do defeito.
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  let requests = []
+  page.on('request', (r) => {
+    if (r.url().includes('/api/admin/') && r.method() === 'GET') requests.push(r.url())
+  })
+  const activeDot = () =>
+    page.locator('.specialties-dot').evaluateAll((els) =>
+      els.findIndex((el) => el.classList.contains('is-active')),
+    )
+  /** Requisições administrativas feitas durante duas trocas do carrossel. */
+  const requestsDuringCarousel = async () => {
+    await page.waitForLoadState('networkidle')
+    requests = []
+    for (let i = 0; i < 2; i += 1) {
+      const before = await activeDot()
+      await expect.poll(activeDot, { timeout: 15_000 }).not.toBe(before)
+    }
+    await page.waitForTimeout(500)
+    return requests
+  }
+  try {
+    await openAgendaFromLanding(page)
+    expect(await requestsDuringCarousel()).toEqual([])
+
+    await agendaOf(page).getByRole('button', { name: 'Fechar agenda' }).click()
+    await page
+      .getByRole('dialog', { name: 'Painel administrativo' })
+      .getByRole('button', { name: /Blog/ })
+      .click()
+    await expect(page.getByRole('dialog', { name: 'Publicações do blog' })).toBeVisible()
+    expect(await requestsDuringCarousel()).toEqual([])
+  } finally {
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 34. Sessão: 401 em qualquer chamada administrativa volta ao login
+// =====================================================================
+
+for (const [alvo, selector] of [
+  ['da capa', '.bp-cover-row input[type="file"]'],
+  ['no texto', '.bp-toolbar input[type="file"]'],
+]) {
+  test(`34a. sessão vencida no upload de imagem ${alvo} volta ao login`, async ({ page }) => {
+    const s = await setupAdmin()
+    try {
+      await page.goto('/')
+      await page.evaluate(([k, v]) => window.localStorage.setItem(k, v), [TOKEN_KEY, s.admin.token])
+      await openBlogPanel(page)
+      await page.getByRole('button', { name: '+ Nova publicação' }).first().click()
+      await expireToken(page)
+      await page.locator(selector).setInputFiles(pngFile)
+      await expectLoginScreen(page)
+
+      // Entrar de novo devolve ao mesmo painel.
+      await page.getByRole('button', { name: 'Entrar sem Google (dev)' }).click()
+      await expect(page.getByRole('dialog', { name: 'Publicações do blog' })).toBeVisible()
+    } finally {
+      await s.dispose()
+    }
+  })
+}
+
+test('34b. sessão vencida ao sugerir destinatários do e-mail volta ao login', async ({ page }) => {
+  const s = await setupAdmin()
+  const post = await createPost(s.admin.ctx, { title: `Sessao E2E ${Date.now()}` })
+  try {
+    await page.goto('/')
+    await page.evaluate(([k, v]) => window.localStorage.setItem(k, v), [TOKEN_KEY, s.admin.token])
+    await openBlogPanel(page)
+    await expireToken(page)
+    await page
+      .locator('.bp-card', { hasText: post.title })
+      .getByRole('button', { name: 'Enviar por e-mail' })
+      .click()
+    await expectLoginScreen(page)
+  } finally {
+    await s.admin.ctx.delete(`/api/admin/blog/${post.id}`)
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 35. Toast
+// =====================================================================
+
+test('35. um aviso novo fica o tempo inteiro na tela, mesmo logo depois de outro', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const post = await createPost(s.admin.ctx, { title: `Aviso E2E ${Date.now()}` })
+  try {
+    await openBlogPanel(page)
+    const card = page.locator('.bp-card', { hasText: post.title })
+    const aviso = (texto) => page.getByRole('status').filter({ hasText: texto })
+
+    await card.getByRole('button', { name: 'Fixar na página inicial' }).click()
+    await expect(aviso('Publicação fixada na página inicial.')).toBeVisible()
+    await page.waitForTimeout(2500)
+    await card.getByRole('button', { name: 'Desafixar da página inicial' }).click()
+    await expect(aviso('Publicação desafixada.')).toBeVisible()
+    // O temporizador do primeiro aviso venceria aqui (3,5 s depois dele).
+    await page.waitForTimeout(2000)
+    await expect(aviso('Publicação desafixada.')).toBeVisible({ timeout: 1 })
+    // E o segundo some sozinho.
+    await expect(aviso('Publicação desafixada.')).toHaveCount(0)
+  } finally {
+    await s.admin.ctx.delete(`/api/admin/blog/${post.id}`)
+    await s.dispose()
+  }
+})

@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { api, resolveMediaUrl } from '../lib/api'
+import { adminApi } from '../lib/adminSession'
+import { resolveMediaUrl } from '../lib/api'
+import { useToast } from '../lib/useToast'
+import Toast from './Toast'
 import { ConfirmDialog, Modal } from './agenda/Sheets'
 import '../styles/agenda.css'
 import '../styles/admin.css'
@@ -125,7 +128,7 @@ function PostForm({ initial, onSubmit, onClose }) {
   const uploadFile = async (file) => {
     const fd = new FormData()
     fd.append('file', file)
-    const result = await api.upload('/api/admin/uploads', fd, { auth: true })
+    const result = await adminApi.upload('/api/admin/uploads', fd)
     return result.url
   }
 
@@ -354,8 +357,8 @@ function SendEmailModal({ post, onSend, onClose }) {
 
   useEffect(() => {
     let cancelled = false
-    api
-      .get('/api/admin/blog/recipients', { auth: true })
+    adminApi
+      .get('/api/admin/blog/recipients')
       .then((emails) => {
         if (!cancelled) setRecipientsText(emails.join('\n'))
       })
@@ -450,11 +453,11 @@ function SendEmailModal({ post, onSend, onClose }) {
   )
 }
 
-export default function BlogPanel({ onClose, onAuthExpired, onChanged }) {
+export default function BlogPanel({ onClose, onChanged }) {
   const [posts, setPosts] = useState(null)
   const [modal, setModal] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [toast, setToast] = useState(null)
+  const [toast, showToast] = useToast()
   const [loadError, setLoadError] = useState(null)
 
   useEffect(() => {
@@ -464,33 +467,15 @@ export default function BlogPanel({ onClose, onAuthExpired, onChanged }) {
     }
   }, [])
 
-  const showToast = useCallback((message, kind = 'ok') => {
-    setToast({ message, kind })
-    window.setTimeout(() => setToast(null), 3500)
-  }, [])
-
-  const guard = useCallback(
-    (err) => {
-      if (err?.status === 401) {
-        onAuthExpired()
-        return true
-      }
-      return false
-    },
-    [onAuthExpired],
-  )
-
   const load = useCallback(() => {
-    api
-      .get('/api/admin/blog', { auth: true })
+    adminApi
+      .get('/api/admin/blog')
       .then((data) => {
         setPosts(data)
         setLoadError(null)
       })
-      .catch((err) => {
-        if (!guard(err)) setLoadError('Não foi possível carregar as publicações.')
-      })
-  }, [guard])
+      .catch(() => setLoadError('Não foi possível carregar as publicações.'))
+  }, [])
 
   useEffect(() => {
     load()
@@ -504,71 +489,59 @@ export default function BlogPanel({ onClose, onAuthExpired, onChanged }) {
     )
 
   const submitPost = async (payload, existingId) => {
-    try {
-      if (existingId) {
-        const updated = await api.patch(`/api/admin/blog/${existingId}`, payload, { auth: true })
-        setPosts((list) => sortPosts(list.map((p) => (p.id === existingId ? updated : p))))
-        showToast('Publicação atualizada.')
-      } else {
-        const created = await api.post('/api/admin/blog', payload, { auth: true })
-        setPosts((list) => sortPosts([created, ...list]))
-        showToast('Publicação criada.')
-      }
-      setModal(null)
-      onChanged?.()
-    } catch (err) {
-      if (guard(err)) return
-      throw err
+    if (existingId) {
+      const updated = await adminApi.patch(`/api/admin/blog/${existingId}`, payload)
+      setPosts((list) => sortPosts(list.map((p) => (p.id === existingId ? updated : p))))
+      showToast('Publicação atualizada.')
+    } else {
+      const created = await adminApi.post('/api/admin/blog', payload)
+      setPosts((list) => sortPosts([created, ...list]))
+      showToast('Publicação criada.')
     }
+    setModal(null)
+    onChanged?.()
   }
 
   const togglePin = async (post) => {
     try {
-      const updated = await api.patch(
+      const updated = await adminApi.patch(
         `/api/admin/blog/${post.id}`,
         { pinned: !post.pinned },
-        { auth: true },
       )
       setPosts((list) => sortPosts(list.map((p) => (p.id === post.id ? updated : p))))
       showToast(updated.pinned ? 'Publicação fixada na página inicial.' : 'Publicação desafixada.')
       onChanged?.()
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível atualizar.', 'error')
+      showToast(err.detail || 'Não foi possível atualizar.', 'error')
     }
   }
 
   const changeStatus = async (post, status) => {
     try {
-      const updated = await api.patch(`/api/admin/blog/${post.id}`, { status }, { auth: true })
+      const updated = await adminApi.patch(`/api/admin/blog/${post.id}`, { status })
       setPosts((list) => sortPosts(list.map((p) => (p.id === post.id ? updated : p))))
       showToast(
         status === 'published' ? 'Publicação publicada.' : 'Publicação arquivada.',
       )
       onChanged?.()
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível atualizar.', 'error')
+      showToast(err.detail || 'Não foi possível atualizar.', 'error')
     }
   }
 
-  const sendMarketingEmail = async (post, payload) => {
-    try {
-      return await api.post(`/api/admin/blog/${post.id}/send-email`, payload, { auth: true })
-    } catch (err) {
-      if (guard(err)) return { sent: 0, failed: [] }
-      throw err
-    }
-  }
+  const sendMarketingEmail = (post, payload) =>
+    adminApi.post(`/api/admin/blog/${post.id}/send-email`, payload)
 
   const deletePost = async (post) => {
     setBusy(true)
     try {
-      await api.delete(`/api/admin/blog/${post.id}`, { auth: true })
+      await adminApi.delete(`/api/admin/blog/${post.id}`)
       setPosts((list) => list.filter((p) => p.id !== post.id))
       setModal(null)
       showToast('Publicação excluída.')
       onChanged?.()
     } catch (err) {
-      if (!guard(err)) showToast(err.detail || 'Não foi possível excluir.', 'error')
+      showToast(err.detail || 'Não foi possível excluir.', 'error')
     } finally {
       setBusy(false)
     }
@@ -730,11 +703,7 @@ export default function BlogPanel({ onClose, onAuthExpired, onChanged }) {
         />
       )}
 
-      {toast && (
-        <div className={`ag-toast ag-toast--${toast.kind}`} role="status" aria-live="polite">
-          {toast.message}
-        </div>
-      )}
+      <Toast toast={toast} />
     </div>
   )
 }

@@ -23,7 +23,8 @@ const BlogPanel = lazy(() => import('./components/BlogPanel'))
 const ManageBooking = lazy(() => import('./components/ManageBooking'))
 const BlogPage = lazy(() => import('./pages/BlogPage'))
 const PostPage = lazy(() => import('./pages/PostPage'))
-import { api, clearToken, getToken } from './lib/api'
+import { api } from './lib/api'
+import { useAdminSession } from './lib/adminSession'
 import { useAvailableImage } from './lib/useAvailableImage'
 import {
   heroImage as heroPlaceholder,
@@ -441,7 +442,7 @@ function Landing() {
   const [manageToken, setManageToken] = useState(() =>
     new URLSearchParams(window.location.search).get('manage'),
   )
-  const [isAdminAuthed, setIsAdminAuthed] = useState(() => Boolean(getToken()))
+  const isAdminAuthed = useAdminSession()
   const [presetSpecialty, setPresetSpecialty] = useState(null)
   const [blogPosts, setBlogPosts] = useState(fallbackBlogPosts)
   const [blogTick, setBlogTick] = useState(0)
@@ -859,10 +860,7 @@ function Landing() {
         )}
 
         {adminScreen && !isAdminAuthed && (
-          <AdminLogin
-            onSuccess={() => setIsAdminAuthed(true)}
-            onClose={() => setAdminScreen(null)}
-          />
+          <AdminLogin onClose={() => setAdminScreen(null)} />
         )}
         {adminScreen === 'hub' && isAdminAuthed && (
           <AdminHub
@@ -872,21 +870,11 @@ function Landing() {
           />
         )}
         {adminScreen === 'agenda' && isAdminAuthed && (
-          <AgendaPanel
-            onClose={() => setAdminScreen('hub')}
-            onAuthExpired={() => {
-              clearToken()
-              setIsAdminAuthed(false)
-            }}
-          />
+          <AgendaPanel onClose={() => setAdminScreen('hub')} />
         )}
         {adminScreen === 'blog' && isAdminAuthed && (
           <BlogPanel
             onClose={() => setAdminScreen('hub')}
-            onAuthExpired={() => {
-              clearToken()
-              setIsAdminAuthed(false)
-            }}
             onChanged={() => setBlogTick((t) => t + 1)}
           />
         )}
