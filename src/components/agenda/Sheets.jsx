@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'framer-motion'
+import { MODALITIES, modalityLabel, statusLabel } from '../../lib/appointmentLabels'
+import { useForceable } from '../../lib/useForceable'
 import {
   MONTHS_SHORT,
   PY_WEEKDAY_LABELS,
-  STATUS_LABELS,
   compareSpecificity,
   fmtDayLabel,
   fmtFullDate,
@@ -21,12 +22,7 @@ import {
   winningPeriod,
 } from './utils'
 
-const MODALITY_LABELS = {
-  online: 'Online',
-  presencial_bsb: 'Presencial — Brasília',
-  presencial_rj: 'Presencial — Rio de Janeiro',
-}
-const MODALITY_OPTIONS = Object.entries(MODALITY_LABELS)
+const MODALITY_OPTIONS = Object.entries(MODALITIES)
 
 // A programação takes bookings for its `location`, plus online when a
 // presencial window has `also_online`. Never two presencial cities at once.
@@ -51,8 +47,8 @@ function locationPayload(locs) {
     : { location: 'online', also_online: false }
 }
 
-function locationsLabel(locs, labels = MODALITY_LABELS) {
-  return locs.map((l) => labels[l] || l).join(' + ')
+function locationsLabel(locs, field = 'label') {
+  return locs.map((l) => MODALITIES[l]?.[field] || l).join(' + ')
 }
 
 const IconTrash = () => (
@@ -111,11 +107,7 @@ const IconUser = () => (
   </svg>
 )
 
-const MODALITY_CARD_META = {
-  online: { icon: <IconVideo />, label: 'Online', desc: 'Consulta por vídeo' },
-  presencial_bsb: { icon: <IconPin />, label: 'Presencial', desc: 'Brasília' },
-  presencial_rj: { icon: <IconPin />, label: 'Presencial', desc: 'Rio de Janeiro' },
-}
+const modalityIcon = (value) => (value === 'online' ? <IconVideo /> : <IconPin />)
 
 /* ---------- generic shell ---------- */
 
@@ -217,6 +209,19 @@ export function ConfirmDialog({
   )
 }
 
+/** Pergunta aberta de um `useForceable`: aceitar repete o envio com `force`. */
+export function ConflictDialog({ conflict }) {
+  return (
+    <ConfirmDialog
+      {...conflict.question}
+      danger
+      busy={conflict.sending}
+      onConfirm={conflict.accept}
+      onCancel={conflict.dismiss}
+    />
+  )
+}
+
 /* ---------- appointment details ---------- */
 
 function contactHref(contact) {
@@ -232,10 +237,10 @@ export function ApptDetails({ appt, specialty, busy, onStatus, onCancelAppt, onE
       <div className="ag-details">
         <div className="ag-details__top">
           <span className={`ag-badge ag-badge--${appt.status}`}>
-            {STATUS_LABELS[appt.status]}
+            {statusLabel(appt.status)}
           </span>
           <span className="ag-badge ag-badge--type">
-            {MODALITY_LABELS[appt.type] || appt.type}
+            {modalityLabel(appt.type)}
           </span>
         </div>
         <dl className="ag-details__list">
@@ -332,10 +337,11 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
     notes: initial.notes || '',
   }))
   const [endTouched, setEndTouched] = useState(Boolean(initial.id))
-  const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
-  const [conflict, setConflict] = useState(false)
+  const { attempt, question: conflict, sending: busy, accept, dismiss } = useForceable()
   const [notifyEmail, setNotifyEmail] = useState(true)
+  // Pode mudar com a pergunta de conflito aberta; o reenvio usa o valor atual.
+  const notifyRef = useRef(true)
 
   const scheduleChanged =
     isEdit &&
@@ -360,20 +366,23 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
       }
       return next
     })
-    setConflict(false)
+    dismiss()
     setError(null)
   }
+
+  // "Realizada" e "Não compareceu" só aparecem em quem já está assim.
+  const statusOptions = ['confirmed', 'pending', 'cancelled']
+  if (initial.status && !statusOptions.includes(initial.status)) statusOptions.push(initial.status)
 
   const invalidTime =
     form.start && form.end && timeToMin(form.end) <= timeToMin(form.start)
 
-  const submit = async (e, force = false) => {
-    e?.preventDefault()
+  const submit = async (e) => {
+    e.preventDefault()
     if (invalidTime) return
-    setBusy(true)
     setError(null)
-    try {
-      await onSubmit({
+    const save = (force) =>
+      onSubmit({
         client_name: form.client_name.trim(),
         client_contact: form.client_contact.trim(),
         client_email: form.client_email.trim() || null,
@@ -385,13 +394,12 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
         status: form.status,
         notes: form.notes.trim() || null,
         force,
-        notify_email: showNotifyCheckbox ? notifyEmail : true,
+        notify_email: showNotifyCheckbox ? notifyRef.current : true,
       })
+    try {
+      await attempt(save, () => ({ message: 'Já existe uma consulta nesse horário.' }))
     } catch (err) {
-      if (err.status === 409) setConflict(true)
-      else setError(err.detail || 'Não foi possível salvar. Tente novamente.')
-    } finally {
-      setBusy(false)
+      setError(err.detail || 'Não foi possível salvar. Tente novamente.')
     }
   }
 
@@ -415,7 +423,7 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
           </div>
           <div className="ag-modal__summary-row">
             <IconPin />
-            <span>{MODALITY_LABELS[form.type] || form.type}</span>
+            <span>{modalityLabel(form.type)}</span>
           </div>
         </div>
       }
@@ -516,8 +524,7 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
         <fieldset className="ag-field">
           <legend>Modalidade</legend>
           <div className="ag-modality-cards">
-            {MODALITY_OPTIONS.map(([value]) => {
-              const meta = MODALITY_CARD_META[value]
+            {MODALITY_OPTIONS.map(([value, meta]) => {
               const selected = form.type === value
               return (
                 <button
@@ -526,10 +533,10 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
                   className={`ag-modality-card${selected ? ' is-selected' : ''}`}
                   onClick={() => set('type')(value)}
                 >
-                  <span className="ag-modality-card__icon">{meta.icon}</span>
+                  <span className="ag-modality-card__icon">{modalityIcon(value)}</span>
                   <span className="ag-modality-card__text">
-                    <strong>{meta.label}</strong>
-                    <small>{meta.desc}</small>
+                    <strong>{meta.kind}</strong>
+                    <small>{meta.place}</small>
                   </span>
                   {selected && (
                     <span className="ag-modality-card__check">
@@ -544,9 +551,11 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
         <label className="ag-field">
           <span>Situação</span>
           <select value={form.status} onChange={set('status')}>
-            <option value="confirmed">Confirmada</option>
-            <option value="pending">Aguardando</option>
-            <option value="cancelled">Cancelada</option>
+            {statusOptions.map((value) => (
+              <option key={value} value={value}>
+                {statusLabel(value)}
+              </option>
+            ))}
           </select>
         </label>
         <label className="ag-field">
@@ -561,7 +570,10 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
             <input
               type="checkbox"
               checked={notifyEmail}
-              onChange={(e) => setNotifyEmail(e.target.checked)}
+              onChange={(e) => {
+                notifyRef.current = e.target.checked
+                setNotifyEmail(e.target.checked)
+              }}
             />
             {form.status === 'cancelled'
               ? 'Avisar a paciente por e-mail sobre o cancelamento'
@@ -571,12 +583,12 @@ export function ApptForm({ initial, specialties, onSubmit, onClose, title }) {
 
         {conflict && (
           <div className="ag-form__conflict" role="alert">
-            <p>Já existe uma consulta nesse horário.</p>
+            <p>{conflict.message}</p>
             <button
               type="button"
               className="ag-btn ag-btn--danger"
               disabled={busy}
-              onClick={(e) => submit(e, true)}
+              onClick={accept}
             >
               Salvar mesmo assim
             </button>
@@ -745,14 +757,14 @@ export function OverrideForm({ kind, initial, specialties, onSubmit, onClose }) 
           <fieldset className="ag-field">
             <legend>Modalidade</legend>
             <div className="ag-segment ag-segment--wrap">
-              {MODALITY_OPTIONS.map(([value, lbl]) => (
+              {MODALITY_OPTIONS.map(([value, { label }]) => (
                 <button
                   key={value}
                   type="button"
                   className={form.location === value ? 'is-selected' : ''}
                   onClick={() => setForm((f) => ({ ...f, location: value }))}
                 >
-                  {lbl}
+                  {label}
                 </button>
               ))}
             </div>
@@ -829,7 +841,7 @@ export function OverrideDetails({ ov, specialty, busy, onDelete, onClose }) {
         {!isBlock && ov.location && (
           <div>
             <dt>Local</dt>
-            <dd>{MODALITY_LABELS[ov.location] || ov.location}</dd>
+            <dd>{modalityLabel(ov.location)}</dd>
           </div>
         )}
         {ov.reason && (
@@ -956,12 +968,6 @@ const popoverMotion = (reduce) => ({
   transition: { duration: reduce ? 0.1 : 0.16, ease: [0.2, 0.8, 0.2, 1] },
 })
 
-const LOCATION_SHORT = {
-  online: 'Online',
-  presencial_bsb: 'Brasília',
-  presencial_rj: 'Rio de Janeiro',
-}
-
 // Multi-select: online plus at most one city. Each click saves right away and
 // the panel stays open so online + city can be picked in a row.
 function LocationPicker({ value, label, open, onOpenChange, onSelect, reduce, disabled }) {
@@ -990,8 +996,8 @@ function LocationPicker({ value, label, open, onOpenChange, onSelect, reduce, di
         disabled={disabled}
         onClick={() => onOpenChange(!open)}
       >
-        <span className="ag-tpick__icon">{MODALITY_CARD_META[city || 'online'].icon}</span>
-        <span>{locationsLabel(value, LOCATION_SHORT)}</span>
+        <span className="ag-tpick__icon">{modalityIcon(city || 'online')}</span>
+        <span>{locationsLabel(value, 'short')}</span>
         <IconChevron />
       </button>
       <AnimatePresence>
@@ -1008,8 +1014,7 @@ function LocationPicker({ value, label, open, onOpenChange, onSelect, reduce, di
             <li className="ag-tpick__note" aria-hidden="true">
               Online + uma cidade
             </li>
-            {MODALITY_OPTIONS.map(([loc]) => {
-              const m = MODALITY_CARD_META[loc]
+            {MODALITY_OPTIONS.map(([loc, m]) => {
               const selected = value.includes(loc)
               const next = toggleLocation(value, loc)
               return (
@@ -1024,10 +1029,10 @@ function LocationPicker({ value, label, open, onOpenChange, onSelect, reduce, di
                     onClick={() => next && !disabled && onSelect(next)}
                   >
                     <span className="ag-tpick__opt">
-                      <span className="ag-tpick__icon">{m.icon}</span>
+                      <span className="ag-tpick__icon">{modalityIcon(loc)}</span>
                       <span>
-                        <strong>{m.label}</strong>
-                        <small>{m.desc}</small>
+                        <strong>{m.kind}</strong>
+                        <small>{m.place}</small>
                       </span>
                     </span>
                     {selected && <IconCheck />}
@@ -1227,7 +1232,7 @@ function ScheduleDayRow({
     <button
       type="button"
       className="ag-sched__iconbtn"
-      onClick={() => onAdd(weekday, rules)}
+      onClick={onAdd}
       aria-label={`Adicionar horário em ${label.toLowerCase()}`}
       title="Adicionar horário"
       disabled={busy}
@@ -1247,7 +1252,7 @@ function ScheduleDayRow({
             type="checkbox"
             checked={enabled}
             disabled={busy}
-            onChange={() => (enabled ? onClearDay(weekday, rules) : onAdd(weekday, rules))}
+            onChange={() => (enabled ? onClearDay() : onAdd())}
           />
           <span className="ag-toggle__switch" aria-hidden="true" />
           <span className="ag-sched__dayname">{label}</span>
@@ -1320,7 +1325,7 @@ function ScheduleDayRow({
                         weekday={weekday}
                         reduce={reduce}
                         disabled={busy}
-                        onApply={(targets) => onCopy(rules, targets)}
+                        onApply={onCopy}
                         {...panelProps(`copy-${weekday}`)}
                       />
                     </>
@@ -1585,22 +1590,10 @@ function PeriodEditor({ period, periods, busy, onSave, onDelete, onSelect }) {
   )
 }
 
-export function ScheduleList({
-  periods,
-  rules,
-  selectedId,
-  onSelect,
-  busy,
-  onCreatePeriod,
-  onUpdatePeriod,
-  onDeletePeriod,
-  onAdd,
-  onDelete,
-  onUpdateRule,
-  onCopy,
-  onClearDay,
-  onClose,
-}) {
+/** Editor de vigências; dados, comandos e conflitos vêm de `useSchedule`. */
+export function ScheduleList({ schedule, onClose }) {
+  const { periods, rules, selectedId, select, busy, conflict } = schedule
+  const [deleting, setDeleting] = useState(null)
   const reduce = useReducedMotion() ?? false
   const todayIso = toIso(startOfToday())
   const [showExpired, setShowExpired] = useState(false)
@@ -1648,6 +1641,38 @@ export function ScheduleList({
     if (open) setOpenDay(day)
   }
 
+  if (conflict.question) return <ConflictDialog conflict={conflict} />
+
+  if (deleting) {
+    return (
+      <ConfirmDialog
+        title="Excluir janela de horário"
+        message="Excluir essa janela de horário e todos os horários dela? Nas datas que ela cobria, volta a valer a janela mais ampla (se houver). Consultas já marcadas não são canceladas."
+        confirmLabel="Excluir janela"
+        danger
+        busy={busy}
+        onConfirm={async () => {
+          await schedule.deletePeriod(deleting)
+          setDeleting(null)
+        }}
+        onCancel={() => setDeleting(null)}
+      />
+    )
+  }
+
+  if (schedule.failed) {
+    return (
+      <Modal title="Programações" onClose={onClose} wide>
+        <div className="ag-empty">
+          <p>Não foi possível carregar as programações.</p>
+          <button type="button" className="ag-btn ag-btn--primary" onClick={schedule.reload}>
+            Tentar novamente
+          </button>
+        </div>
+      </Modal>
+    )
+  }
+
   return (
     <Modal title="Programações" onClose={onClose} wide>
       <p className="ag-form__hint">
@@ -1684,7 +1709,7 @@ export function ScheduleList({
                     aria-selected={p.id === selected.id}
                     className={`ag-period-tab${isCurrent ? ' is-current' : ''}${expired ? ' is-expired' : ''}${p.id === selected.id ? ' is-selected' : ''}`}
                     title={isCurrent ? 'Atual — vale hoje' : undefined}
-                    onClick={() => onSelect(p.id)}
+                    onClick={() => select(p.id)}
                   >
                     <span className="ag-period-tab__label">{periodLabel(p)}</span>
                     {isCurrent && (
@@ -1707,7 +1732,7 @@ export function ScheduleList({
             reduce={reduce}
             disabled={busy}
             prominent={!selected}
-            onCreate={onCreatePeriod}
+            onCreate={schedule.createPeriod}
             open={activePanel === 'new-period'}
             onOpenChange={(open) => panelOpenChange(null, 'new-period', open)}
           />
@@ -1719,9 +1744,9 @@ export function ScheduleList({
             period={selected}
             periods={periods}
             busy={busy}
-            onSave={(patch) => onUpdatePeriod(selected, patch)}
-            onDelete={() => onDeletePeriod(selected)}
-            onSelect={onSelect}
+            onSave={(patch) => schedule.updatePeriod(selected, patch)}
+            onDelete={() => setDeleting(selected)}
+            onSelect={select}
           />
         )}
       </section>
@@ -1741,11 +1766,11 @@ export function ScheduleList({
                   elevated={openDay === weekday}
                   openPanel={activePanel}
                   onPanelOpenChange={(id, open) => panelOpenChange(weekday, id, open)}
-                  onAdd={(wd, list) => onAdd(selected.id, wd, list)}
-                  onDelete={onDelete}
-                  onUpdateRule={onUpdateRule}
-                  onCopy={onCopy}
-                  onClearDay={onClearDay}
+                  onAdd={() => schedule.addRule(selected.id, weekday, dayRules)}
+                  onDelete={schedule.deleteRule}
+                  onUpdateRule={schedule.updateRule}
+                  onCopy={(weekdays) => schedule.copyRules(dayRules, weekdays)}
+                  onClearDay={() => schedule.clearDay(dayRules)}
                 />
               ))}
             </div>

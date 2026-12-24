@@ -1,19 +1,5 @@
 const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
-const TOKEN_KEY = 'mv_admin_token'
-
-export function getToken() {
-  return localStorage.getItem(TOKEN_KEY)
-}
-
-export function setToken(token) {
-  localStorage.setItem(TOKEN_KEY, token)
-}
-
-export function clearToken() {
-  localStorage.removeItem(TOKEN_KEY)
-}
-
 export class ApiError extends Error {
   constructor(status, detail, payload) {
     super(detail || `Erro ${status}`)
@@ -26,14 +12,11 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, { method = 'GET', body, auth = false } = {}) {
+async function request(path, { method = 'GET', body, token } = {}) {
   const isFormData = body instanceof FormData
   const headers = {}
   if (body !== undefined && !isFormData) headers['Content-Type'] = 'application/json'
-  if (auth) {
-    const token = getToken()
-    if (token) headers.Authorization = `Bearer ${token}`
-  }
+  if (token) headers.Authorization = `Bearer ${token}`
 
   const res = await fetch(`${BASE_URL}${path}`, {
     method,
@@ -58,12 +41,23 @@ async function request(path, { method = 'GET', body, auth = false } = {}) {
   return res.json()
 }
 
+// Chamadas públicas. As administrativas passam por `adminApi` (adminSession.js).
 export const api = {
   get: (path, opts) => request(path, { ...opts, method: 'GET' }),
   post: (path, body, opts) => request(path, { ...opts, method: 'POST', body }),
   patch: (path, body, opts) => request(path, { ...opts, method: 'PATCH', body }),
   delete: (path, opts) => request(path, { ...opts, method: 'DELETE' }),
   upload: (path, formData, opts) => request(path, { ...opts, method: 'POST', body: formData }),
+}
+
+/** Endereço de imagem aceito no blog: URL http(s) ou o caminho devolvido pelo upload. */
+export function isMediaUrl(url) {
+  if (/^\/uploads\/[\w-]+\.\w+$/.test(url)) return true
+  try {
+    return /^https?:\/\//i.test(url) && Boolean(new URL(url).hostname)
+  } catch {
+    return false
+  }
 }
 
 export function resolveMediaUrl(url) {

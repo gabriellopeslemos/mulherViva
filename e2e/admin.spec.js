@@ -1,5 +1,8 @@
+import { rmSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import {
+  API_URL,
   newApi,
   adminApi,
   specialtyBySlug,
@@ -1135,3 +1138,531 @@ test('31. blog admin: publicado aparece em /blog, rascunho não; publicar e arqu
 // Ao criar o botão, trocar `test.fixme` por `test` e validar: clicar em "Sair"
 // remove `mv_admin_token`, fecha o painel e o próximo "Login" pede autenticação.
 test.fixme('32. logout limpa o token e bloqueia o admin (sem botão de sair na UI)', async () => {})
+
+// =====================================================================
+// utilidades das regressões do painel
+// =====================================================================
+
+const EXPIRED = 'Área administrativa'
+
+/** Hub -> Blog, a partir da landing. */
+async function openBlogPanel(page) {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Login' }).click()
+  await page
+    .getByRole('dialog', { name: 'Painel administrativo' })
+    .getByRole('button', { name: /Blog/ })
+    .click()
+  const blog = page.getByRole('dialog', { name: 'Publicações do blog' })
+  await expect(blog).toBeVisible()
+  await expect(blog.locator('.ag-topbar__title span')).toHaveText(/publicação/)
+  return blog
+}
+
+async function createPost(admin, data) {
+  const res = await admin.post('/api/admin/blog', {
+    data: { body: 'Texto do post.', status: 'published', ...data },
+  })
+  expect(res.status()).toBe(201)
+  return res.json()
+}
+
+/** Troca o token guardado por um vencido: a próxima chamada recebe um 401 real. */
+async function expireToken(page) {
+  await page.evaluate(([k, v]) => window.localStorage.setItem(k, v), [
+    TOKEN_KEY,
+    signJwt({ expInSeconds: -60 }),
+  ])
+}
+
+async function expectLoginScreen(page) {
+  await expect(page.getByRole('heading', { name: EXPIRED })).toBeVisible()
+  await expect(page.locator('.ag-root, .bp-root, .hub-root')).toHaveCount(0)
+  expect(await page.evaluate((k) => window.localStorage.getItem(k), TOKEN_KEY)).toBeNull()
+}
+
+const PNG_1PX = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64',
+)
+const pngFile = { name: 'capa.png', mimeType: 'image/png', buffer: PNG_1PX }
+
+// =====================================================================
+// 33. Sessão: o painel não depende da renderização da landing
+// =====================================================================
+
+test('33. com o carrossel girando, agenda e blog abertos não refazem os carregamentos', async ({ page }) => {
+  test.setTimeout(90_000)
+  const s = await setupAdmin(page)
+  // O padrão da suíte (reduce) desliga o carrossel, que é o gatilho do defeito.
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  let requests = []
+  page.on('request', (r) => {
+    if (r.url().includes('/api/admin/') && r.method() === 'GET') requests.push(r.url())
+  })
+  const activeDot = () =>
+    page.locator('.specialties-dot').evaluateAll((els) =>
+      els.findIndex((el) => el.classList.contains('is-active')),
+    )
+  /** Requisições administrativas feitas durante duas trocas do carrossel. */
+  const requestsDuringCarousel = async () => {
+    await page.waitForLoadState('networkidle')
+    requests = []
+    for (let i = 0; i < 2; i += 1) {
+      const before = await activeDot()
+      await expect.poll(activeDot, { timeout: 15_000 }).not.toBe(before)
+    }
+    await page.waitForTimeout(500)
+    return requests
+  }
+  try {
+    await openAgendaFromLanding(page)
+    expect(await requestsDuringCarousel()).toEqual([])
+
+    await agendaOf(page).getByRole('button', { name: 'Fechar agenda' }).click()
+    await page
+      .getByRole('dialog', { name: 'Painel administrativo' })
+      .getByRole('button', { name: /Blog/ })
+      .click()
+    await expect(page.getByRole('dialog', { name: 'Publicações do blog' })).toBeVisible()
+    expect(await requestsDuringCarousel()).toEqual([])
+  } finally {
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 34. Sessão: 401 em qualquer chamada administrativa volta ao login
+// =====================================================================
+
+for (const [alvo, selector] of [
+  ['da capa', '.bp-cover-row input[type="file"]'],
+  ['no texto', '.bp-toolbar input[type="file"]'],
+]) {
+  test(`34a. sessão vencida no upload de imagem ${alvo} volta ao login`, async ({ page }) => {
+    const s = await setupAdmin()
+    try {
+      await page.goto('/')
+      await page.evaluate(([k, v]) => window.localStorage.setItem(k, v), [TOKEN_KEY, s.admin.token])
+      await openBlogPanel(page)
+      await page.getByRole('button', { name: '+ Nova publicação' }).first().click()
+      await expireToken(page)
+      await page.locator(selector).setInputFiles(pngFile)
+      await expectLoginScreen(page)
+
+      // Entrar de novo devolve ao mesmo painel.
+      await page.getByRole('button', { name: 'Entrar sem Google (dev)' }).click()
+      await expect(page.getByRole('dialog', { name: 'Publicações do blog' })).toBeVisible()
+    } finally {
+      await s.dispose()
+    }
+  })
+}
+
+test('34b. sessão vencida ao sugerir destinatários do e-mail volta ao login', async ({ page }) => {
+  const s = await setupAdmin()
+  const post = await createPost(s.admin.ctx, { title: `Sessao E2E ${Date.now()}` })
+  try {
+    await page.goto('/')
+    await page.evaluate(([k, v]) => window.localStorage.setItem(k, v), [TOKEN_KEY, s.admin.token])
+    await openBlogPanel(page)
+    await expireToken(page)
+    await page
+      .locator('.bp-card', { hasText: post.title })
+      .getByRole('button', { name: 'Enviar por e-mail' })
+      .click()
+    await expectLoginScreen(page)
+  } finally {
+    await s.admin.ctx.delete(`/api/admin/blog/${post.id}`)
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 35. Toast
+// =====================================================================
+
+test('35. um aviso novo fica o tempo inteiro na tela, mesmo logo depois de outro', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const post = await createPost(s.admin.ctx, { title: `Aviso E2E ${Date.now()}` })
+  try {
+    await openBlogPanel(page)
+    const card = page.locator('.bp-card', { hasText: post.title })
+    const aviso = (texto) => page.getByRole('status').filter({ hasText: texto })
+
+    await card.getByRole('button', { name: 'Fixar na página inicial' }).click()
+    await expect(aviso('Publicação fixada na página inicial.')).toBeVisible()
+    await page.waitForTimeout(2500)
+    await card.getByRole('button', { name: 'Desafixar da página inicial' }).click()
+    await expect(aviso('Publicação desafixada.')).toBeVisible()
+    // O temporizador do primeiro aviso venceria aqui (3,5 s depois dele).
+    await page.waitForTimeout(2000)
+    await expect(aviso('Publicação desafixada.')).toBeVisible({ timeout: 1 })
+    // E o segundo some sozinho.
+    await expect(aviso('Publicação desafixada.')).toHaveCount(0)
+  } finally {
+    await s.admin.ctx.delete(`/api/admin/blog/${post.id}`)
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 36. Falha parcial de carregamento
+// =====================================================================
+
+test('36. "Tentar novamente" recarrega só o que falhou, e um sucesso não esconde a outra falha', async ({ page }) => {
+  const s = await setupAdmin(page)
+  await clearAvailability(s.admin.ctx)
+  const { cleanup } = await openDay(s.admin.ctx, futureDate(9))
+  const failing = new Set()
+  const calls = []
+  await page.route('**/api/admin/**', async (route) => {
+    const { pathname } = new URL(route.request().url())
+    calls.push(pathname)
+    if ([...failing].some((f) => pathname.endsWith(f))) {
+      return route.fulfill({ status: 500, json: { detail: 'falha simulada' } })
+    }
+    return route.continue()
+  })
+  const erro = page.getByText('Não foi possível carregar a agenda.')
+  const tentar = page.getByRole('button', { name: 'Tentar novamente' })
+  try {
+    // Vigências/regras falham; o período visível carrega.
+    failing.add('/availability/rules')
+    await openAgendaFromLanding(page)
+    await page.waitForLoadState('networkidle')
+    await expect(erro).toBeVisible()
+
+    // Navegar carrega outro período com sucesso: o erro continua à vista.
+    await agendaOf(page).getByRole('button', { name: 'Próxima semana' }).click()
+    await page.waitForLoadState('networkidle')
+    await expect(erro).toBeVisible()
+
+    failing.clear()
+    calls.length = 0
+    await tentar.click()
+    await expect(erro).toHaveCount(0)
+    await page.waitForLoadState('networkidle')
+    expect(calls).toContain('/api/admin/availability/rules')
+    expect(calls).not.toContain('/api/admin/appointments')
+    await agendaOf(page).getByRole('button', { name: 'Programações' }).click()
+    const prog = page.getByRole('dialog', { name: 'Programações' })
+    await expect(prog.locator('.ag-sched__range')).toHaveCount(1)
+    await prog.getByRole('button', { name: 'Fechar' }).click()
+
+    // Caso inverso: só o período visível falha.
+    failing.add('/admin/appointments')
+    await agendaOf(page).getByRole('button', { name: 'Próxima semana' }).click()
+    await expect(erro).toBeVisible()
+    failing.clear()
+    calls.length = 0
+    await tentar.click()
+    await expect(erro).toHaveCount(0)
+    expect(calls).toContain('/api/admin/appointments')
+    expect(calls).not.toContain('/api/admin/availability/rules')
+  } finally {
+    await cleanup()
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 37. Programação
+// =====================================================================
+
+test('37a. o primeiro horário de uma janela vazia nasce no Rio, e Brasília segue selecionável', async ({ page }) => {
+  const s = await setupAdmin(page)
+  await clearAvailability(s.admin.ctx)
+  await s.admin.ctx.post('/api/admin/availability/periods', {
+    data: { start_date: futureDate(0), end_date: null },
+  })
+  const regras = async () => (await s.admin.ctx.get('/api/admin/availability/rules')).json()
+  try {
+    await openAgendaFromLanding(page)
+    await agendaOf(page).getByRole('button', { name: 'Programações' }).click()
+    const prog = page.getByRole('dialog', { name: 'Programações' })
+    await prog.getByRole('button', { name: 'Adicionar horário em segunda' }).click()
+    await expect(prog.getByRole('button', { name: 'Excluir horário de segunda' })).toBeVisible()
+    expect((await regras()).map((r) => r.location)).toEqual(['presencial_rj'])
+
+    await prog.getByRole('button', { name: /^Local de segunda/ }).click()
+    await prog.getByRole('option', { name: /Brasília/ }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Local atualizado.' })).toBeVisible()
+    expect((await regras()).map((r) => r.location)).toEqual(['presencial_bsb'])
+  } finally {
+    await clearAvailability(s.admin.ctx)
+    await s.dispose()
+  }
+})
+
+test('37b. mudar o horário de uma regra com consulta confirmada pergunta antes e reenvia com force', async ({ page }) => {
+  const s = await setupAdmin(page)
+  await clearAvailability(s.admin.ctx)
+  const date = futureDate(9)
+  const dia = WEEKDAY_LABELS[backendWeekday(date)]
+  const { rule } = await openDay(s.admin.ctx, date)
+  const inicio = async () => {
+    const rules = await (await s.admin.ctx.get('/api/admin/availability/rules')).json()
+    return hhmm(rules.find((r) => r.id === rule.id).start_time)
+  }
+  try {
+    await createAdminAppointment(s.admin.ctx, {
+      specialtyId: s.spec.id,
+      date,
+      start_time: '09:00:00',
+      end_time: '10:00:00',
+      client_name: `Janela E2E ${Date.now()}`,
+      type: 'presencial_bsb',
+    })
+    await openAgendaFromLanding(page)
+    await agendaOf(page).getByRole('button', { name: 'Programações' }).click()
+    const prog = page.getByRole('dialog', { name: 'Programações' })
+    const mudar = async () => {
+      await prog.getByRole('button', { name: `Início de ${dia}` }).click()
+      await prog.getByRole('option', { name: '10:00', exact: true }).click()
+    }
+    const aviso = page.getByRole('dialog', { name: 'Consultas fora do novo horário' })
+
+    await mudar()
+    await expect(aviso).toContainText('1 consulta(s) afetada(s)')
+    await aviso.getByRole('button', { name: 'Voltar' }).click()
+    await expect(prog).toBeVisible()
+    expect(await inicio()).toBe('09:00')
+
+    await mudar()
+    await aviso.getByRole('button', { name: 'Salvar mesmo assim' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Horário atualizado.' })).toBeVisible()
+    await expect(prog).toBeVisible()
+    expect(await inicio()).toBe('10:00')
+  } finally {
+    await deleteAppointmentsNamed(s.admin.ctx, 'Janela E2E')
+    await clearAvailability(s.admin.ctx)
+    await s.dispose()
+  }
+})
+
+test('37c. copiar horários para outros dias ignora só os conflitos, e desligar o dia remove tudo', async ({ page }) => {
+  const s = await setupAdmin(page)
+  await clearAvailability(s.admin.ctx)
+  const post = (path, data) => s.admin.ctx.post(`/api/admin/availability/${path}`, { data })
+  const period = await (await post('periods', { start_date: futureDate(0), end_date: null })).json()
+  const regra = (weekday, start_time, end_time) =>
+    post('rules', { period_id: period.id, weekday, start_time, end_time, location: 'presencial_rj' })
+  await regra(0, '08:00:00', '10:00:00')
+  await regra(0, '14:00:00', '16:00:00')
+  await regra(1, '09:00:00', '11:00:00')
+  const inicios = async (weekday) =>
+    (await (await s.admin.ctx.get('/api/admin/availability/rules')).json())
+      .filter((r) => r.weekday === weekday)
+      .map((r) => hhmm(r.start_time))
+  try {
+    await openAgendaFromLanding(page)
+    await agendaOf(page).getByRole('button', { name: 'Programações' }).click()
+    const prog = page.getByRole('dialog', { name: 'Programações' })
+    await prog.getByRole('button', { name: /^Copiar horários de segunda/ }).click()
+    const menu = prog.getByRole('dialog', { name: 'Copiar horários' })
+    await menu.getByLabel('Terça').check()
+    await menu.getByLabel('Quarta').check()
+    await menu.getByRole('button', { name: 'Aplicar' }).click()
+    await expect(
+      page.getByRole('status').filter({ hasText: '3 copiado(s), 1 ignorado(s) por conflito' }),
+    ).toBeVisible()
+    expect(await inicios(1)).toEqual(['09:00', '14:00'])
+    expect(await inicios(2)).toEqual(['08:00', '14:00'])
+
+    await prog.locator('.ag-sched__switch', { hasText: 'Segunda' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Dia desativado.' })).toBeVisible()
+    expect(await inicios(0)).toEqual([])
+    expect(await inicios(2)).toEqual(['08:00', '14:00'])
+  } finally {
+    await clearAvailability(s.admin.ctx)
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 38. Status "Realizada" e "Não compareceu"
+// =====================================================================
+
+test('38. consultas realizadas e com falta têm rótulo e estilo em todas as visões', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const date = futureDate(0)
+  const casos = [
+    { status: 'completed', rotulo: 'Realizada', hora: '01' },
+    { status: 'no_show', rotulo: 'Não compareceu', hora: '03' },
+  ].map((c) => ({ ...c, nome: `Status E2E ${c.status} ${Date.now()}` }))
+  try {
+    for (const c of casos) {
+      await createAdminAppointment(s.admin.ctx, {
+        specialtyId: s.spec.id,
+        date,
+        start_time: `${c.hora}:00:00`,
+        end_time: `${c.hora}:50:00`,
+        client_name: c.nome,
+        status: c.status,
+      })
+    }
+    await openAgendaFromLanding(page)
+    const agenda = agendaOf(page)
+    const fundo = (loc) => loc.evaluate((el) => getComputedStyle(el).backgroundColor)
+
+    for (const c of casos) {
+      const cartao = cardOf(page, c.nome)
+      await expect(cartao).toHaveAttribute('title', new RegExp(`${c.rotulo}$`))
+      expect(await fundo(cartao)).not.toBe('rgba(0, 0, 0, 0)')
+      await cartao.click()
+      const detalhes = page.getByRole('dialog', { name: 'Detalhes da consulta' })
+      const selo = detalhes.locator(`.ag-badge--${c.status}`)
+      await expect(selo).toHaveText(c.rotulo)
+      expect(await fundo(selo)).not.toBe('rgba(0, 0, 0, 0)')
+      // Editar mostra a situação real, não "Confirmada".
+      await detalhes.getByRole('button', { name: 'Editar' }).click()
+      const form = page.getByRole('dialog', { name: 'Editar consulta' })
+      await expect(form.getByLabel('Situação').locator('option:checked')).toHaveText(c.rotulo)
+      await form.getByRole('button', { name: 'Fechar' }).click()
+    }
+
+    await agenda.getByRole('radio', { name: 'Consultas' }).click()
+    for (const c of casos) {
+      await expect(
+        agenda.locator('.ag-list__row', { hasText: c.nome }).locator(`.ag-badge--${c.status}`),
+      ).toHaveText(c.rotulo)
+    }
+  } finally {
+    await deleteAppointmentsNamed(s.admin.ctx, 'Status E2E')
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 39. Aviso no diálogo de exclusão
+// =====================================================================
+
+test('39. excluir consulta só avisa sobre e-mail e lista de espera quando eles acontecem', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const futura = futureDate(10)
+  const casos = [
+    { nome: 'futura com e-mail', date: futura, hora: '01', client_email: 'p.e2e@example.com', email: true, espera: true },
+    { nome: 'pendente com e-mail', date: futura, hora: '03', client_email: 'p.e2e@example.com', status: 'pending', email: true, espera: true },
+    { nome: 'futura sem contato', date: futura, hora: '05', email: false, espera: true },
+    { nome: 'ja realizada', date: futura, hora: '07', client_email: 'p.e2e@example.com', status: 'completed', email: false, espera: false },
+    { nome: 'passada', date: futureDate(-7), hora: '09', client_email: 'p.e2e@example.com', email: false, espera: false },
+  ].map((c) => ({ ...c, nome: `Aviso E2E ${c.nome}` }))
+  try {
+    for (const c of casos) {
+      await createAdminAppointment(s.admin.ctx, {
+        specialtyId: s.spec.id,
+        date: c.date,
+        start_time: `${c.hora}:00:00`,
+        end_time: `${c.hora}:50:00`,
+        client_name: c.nome,
+        client_email: c.client_email ?? null,
+        status: c.status ?? 'confirmed',
+      })
+    }
+    for (const c of casos) {
+      await openAgendaAt(page, c.date)
+      if (c.date < futureDate(0)) {
+        await agendaOf(page).getByRole('button', { name: 'Semana anterior' }).click()
+      }
+      await cardOf(page, c.nome).click()
+      await page.getByRole('button', { name: 'Excluir consulta' }).click()
+      const dialogo = page.getByRole('dialog', { name: 'Excluir consulta' })
+      await expect(dialogo).toContainText('Essa ação não pode ser desfeita')
+      const texto = await dialogo.innerText()
+      expect(/receberá um e-mail de cancelamento/.test(texto), c.nome).toBe(c.email)
+      expect(/lista de espera/.test(texto), c.nome).toBe(c.espera)
+    }
+  } finally {
+    await deleteAppointmentsNamed(s.admin.ctx, 'Aviso E2E')
+    await s.dispose()
+  }
+})
+
+// =====================================================================
+// 40–41. Capa do blog
+// =====================================================================
+
+test('40. capa enviada por upload salva e carrega na landing, no /blog e no post', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const titulo = `Capa E2E ${Date.now()}`
+  let url
+  try {
+    await openBlogPanel(page)
+    await page.getByRole('button', { name: '+ Nova publicação' }).first().click()
+    const form = page.getByRole('dialog', { name: 'Nova publicação' })
+    await form.getByLabel('Título').fill(titulo)
+    await form.getByLabel('Status').selectOption('published')
+    await form.getByPlaceholder('Escreva o conteúdo da publicação em Markdown').fill('Texto.')
+    const capa = form.getByPlaceholder('https://...')
+    await form.locator('.bp-cover-row input[type="file"]').setInputFiles(pngFile)
+    await expect(capa).toHaveValue(/^\/uploads\//)
+    url = await capa.inputValue()
+    await form.getByRole('button', { name: 'Salvar' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Publicação criada.' })).toBeVisible()
+
+    const id = (await (await s.admin.ctx.get('/api/admin/blog')).json()).find(
+      (p) => p.title === titulo,
+    ).id
+    const carregou = async (img) => {
+      await img.scrollIntoViewIfNeeded()
+      await expect(img).toHaveAttribute('src', `${API_URL}${url}`)
+      await expect.poll(() => img.evaluate((el) => el.naturalWidth)).toBeGreaterThan(0)
+    }
+    await page.goto('/')
+    await page.locator('#blog').scrollIntoViewIfNeeded()
+    await carregou(page.locator('.blog-slide', { hasText: titulo }).locator('img'))
+    await page.goto('/blog')
+    await carregou(page.locator('.blog-card', { hasText: titulo }).locator('img'))
+    await page.goto(`/blog/${id}`)
+    await carregou(page.locator('.post-cover img'))
+  } finally {
+    const posts = await (await s.admin.ctx.get('/api/admin/blog')).json()
+    for (const p of posts) {
+      if (p.title === titulo) await s.admin.ctx.delete(`/api/admin/blog/${p.id}`)
+    }
+    // O backend não remove o arquivo ao excluir o post.
+    if (url) rmSync(join('backend', 'uploads', basename(url)), { force: true })
+    await s.dispose()
+  }
+})
+
+test('41. endereço da capa: aceita URL http(s) e recusa outros esquemas e caminhos', async ({ page }) => {
+  const s = await setupAdmin(page)
+  const titulo = `Capa E2E ${Date.now()}`
+  try {
+    await openBlogPanel(page)
+    await page.getByRole('button', { name: '+ Nova publicação' }).first().click()
+    const form = page.getByRole('dialog', { name: 'Nova publicação' })
+    await form.getByLabel('Título').fill(titulo)
+    await form.getByPlaceholder('Escreva o conteúdo da publicação em Markdown').fill('Texto.')
+    const capa = form.getByPlaceholder('https://...')
+    for (const ruim of [
+      'javascript:alert(1)',
+      'data:text/html,oi',
+      '//evil.example/x.png',
+      '/uploads/../api/x',
+      '/outra/pasta.png',
+      'capa.png',
+    ]) {
+      await capa.fill(ruim)
+      await form.getByRole('button', { name: 'Salvar' }).click()
+      await expect(form.getByText(/endereço completo da imagem/), ruim).toBeVisible()
+      await capa.fill('')
+      await expect(form.getByText(/endereço completo da imagem/)).toHaveCount(0)
+    }
+    await capa.fill('https://example.com/capa.png')
+    await form.getByRole('button', { name: 'Salvar' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Publicação criada.' })).toBeVisible()
+    const posts = await (await s.admin.ctx.get('/api/admin/blog')).json()
+    expect(posts.filter((p) => p.title === titulo).map((p) => p.image_url)).toEqual([
+      'https://example.com/capa.png',
+    ])
+  } finally {
+    const posts = await (await s.admin.ctx.get('/api/admin/blog')).json()
+    for (const p of posts) {
+      if (p.title === titulo) await s.admin.ctx.delete(`/api/admin/blog/${p.id}`)
+    }
+    await s.dispose()
+  }
+})

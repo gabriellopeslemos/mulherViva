@@ -609,6 +609,18 @@
   opacity: 0.8;
 }
 
+.ag-appt--completed {
+  background: var(--surface-soft);
+  color: var(--accent-strong);
+  border: 1.5px solid var(--accent);
+}
+
+.ag-appt--no_show {
+  background: var(--surface);
+  color: var(--text-muted);
+  border: 1.5px dashed var(--text-muted);
+}
+
 .ag-appt.is-drag-source {
   opacity: 0.35;
   cursor: grabbing;
@@ -1075,6 +1087,18 @@
 .ag-badge--cancelled {
   background: #efe7eb;
   color: #8a7682;
+}
+
+.ag-badge--completed {
+  background: var(--surface-soft);
+  color: var(--accent-strong);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.ag-badge--no_show {
+  background: var(--surface);
+  color: var(--text-muted);
+  box-shadow: inset 0 0 0 1px var(--text-muted);
 }
 
 .ag-badge--type {
@@ -2683,6 +2707,18 @@
   background: #efe7eb;
   color: #8a7682;
   text-decoration: line-through;
+}
+
+.ag-month__chip--completed {
+  background: var(--surface-soft);
+  color: var(--accent-strong);
+  border: 1px solid var(--accent);
+}
+
+.ag-month__chip--no_show {
+  background: var(--surface);
+  color: var(--text-muted);
+  border: 1px dashed var(--text-muted);
 }
 
 .ag-month__more {

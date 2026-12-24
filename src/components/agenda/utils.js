@@ -98,10 +98,18 @@ export function fmtShortDate(iso) {
   return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]} ${d.getFullYear()}`
 }
 
-export const STATUS_LABELS = {
-  pending: 'Aguardando',
-  confirmed: 'Confirmada',
-  cancelled: 'Cancelada',
+/**
+ * Quem fica sabendo se `appt` for excluída, para o diálogo de confirmação.
+ * Espelha `delete` em backend/app/services/appointments.py: só a exclusão de uma
+ * consulta que ainda ia acontecer conta como cancelamento.
+ */
+export function deletionNotice(appt, now = new Date()) {
+  const start = parseIso(appt.date)
+  start.setMinutes(timeToMin(appt.start_time))
+  if (!['pending', 'confirmed'].includes(appt.status) || start <= now) return ''
+  return appt.client_email
+    ? 'Como a consulta ainda não aconteceu, a paciente receberá um e-mail de cancelamento e a lista de espera será avisada, se houver alguém aguardando.'
+    : 'Como a consulta ainda não aconteceu, a lista de espera será avisada, se houver alguém aguardando. A paciente não tem e-mail cadastrado: avise-a por outro meio.'
 }
 
 /* ---------- vigências (schedule periods) ----------
