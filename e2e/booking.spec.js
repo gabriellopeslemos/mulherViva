@@ -4,6 +4,9 @@ import {
   adminApi,
   specialtyBySlug,
   openDay,
+  createPeriod,
+  createRule,
+  backendWeekday,
   futureDate,
   getSlots,
   clearAvailability,
@@ -625,8 +628,17 @@ test('antecedência máxima: dias além de max_booking_advance_days não têm sl
   expect(await getSlots(api, spec.id, far)).toEqual([])
 
   await openWizard(page)
-  await gotoMonth(page, far)
-  await expect(dayButton(page, far, false)).toBeDisabled()
+  await gotoMonth(page, near)
+  await expect(dayButton(page, near)).toBeEnabled()
+  const lastBookable = futureDate(4)
+  if (far.slice(0, 7) === lastBookable.slice(0, 7)) {
+    await gotoMonth(page, far)
+    await expect(dayButton(page, far, false)).toBeDisabled()
+  } else {
+    // O mês seguinte fica todo além do limite: o calendário nem chega nele.
+    await gotoMonth(page, lastBookable)
+    await expect(page.getByRole('button', { name: 'Próximo mês' })).toBeDisabled()
+  }
   await gotoMonth(page, near)
   await expect(dayButton(page, near)).toBeEnabled()
 
@@ -757,4 +769,149 @@ test('aviso LGPD (RETENTION_NOTICE) aparece nos dados pessoais', async ({ page }
   await expect(currentStep(page)).toContainText('Dados pessoais')
   await expect(page.locator('.bk-privacy')).toHaveText(RETENTION_NOTICE)
   await expect(page.locator('.bk-privacy')).toContainText('contato@mulherviva.org')
+})
+
+// ---- busca automática, horizonte e lista de espera ----
+
+/** Abre `location` só em `date` (a vigência dura um único dia). */
+async function openOnly(date, { specialty_id = null } = {}) {
+  const period = await createPeriod(admin.ctx, date, date)
+  await createRule(admin.ctx, {
+    period_id: period.id,
+    weekday: backendWeekday(date),
+    start_time: '09:00:00',
+    end_time: '12:00:00',
+    location: LOCATION,
+    specialty_id,
+  })
+}
+
+const calendarHeading = (page) => page.locator('.bk-calendar__nav strong')
+const nextFree = (page) => page.locator('.bk-nextfree')
+// O carrossel repete os cards e os move sozinho; qualquer cópia serve.
+const clickCard = (page, title) =>
+  page
+    .locator('.specialty-card', { has: page.getByRole('heading', { name: title }) })
+    .first()
+    .getByRole('link', { name: /Agendar Consulta/ })
+    .dispatchEvent('click')
+
+test('calendário alcança toda a antecedência configurada, em consultas de até 31 dias', async ({
+  page,
+}) => {
+  const date = futureDate(100)
+  await openOnly(date)
+  await setSettings(admin.ctx, { max_booking_advance_days: 120 })
+  const ranges = []
+  page.on('request', (r) => {
+    const url = new URL(r.url())
+    if (url.pathname !== '/api/slots') return
+    const [from, to] = ['date_from', 'date_to'].map((k) => Date.parse(url.searchParams.get(k)))
+    ranges.push((to - from) / 86_400_000 + 1)
+  })
+
+  await openWizard(page)
+  // A busca automática chega sozinha ao único dia aberto.
+  await expect(dayButton(page, date)).toHaveAttribute('aria-pressed', 'true')
+  await expect(slotRadios(page)).toHaveText(['09:00', '10:00', '11:00'])
+
+  const { y, m } = parts(futureDate(120))
+  await gotoMonth(page, futureDate(120))
+  await expect(calendarHeading(page)).toHaveText(`${MONTHS[m - 1]} ${y}`)
+  await expect(page.getByRole('button', { name: 'Próximo mês' })).toBeDisabled()
+  expect(Math.max(...ranges)).toBeLessThanOrEqual(31)
+})
+
+test('lista de espera: a data só vai como preferida quando a paciente a escolhe', async ({
+  page,
+}) => {
+  const date = futureDate(4)
+  await openDay(admin.ctx, date, { location: LOCATION })
+  const stamp = Date.now()
+  cleanups.push(async () => {
+    const entries = await admin.ctx.get('/api/admin/waitlist')
+    for (const e of await entries.json()) {
+      if (e.client_email.includes(`${stamp}`)) {
+        await admin.ctx.delete(`/api/admin/waitlist/${e.id}`)
+      }
+    }
+  })
+
+  const join = async (email) => {
+    await page.getByRole('button', { name: /Entre na lista de espera/ }).click()
+    const form = page.locator('form.bk-morph')
+    await form.getByLabel('Nome completo').fill('Lívia Espera')
+    await form.getByLabel('E-mail').fill(email)
+    const hint = await form.locator('.bk-waitlist__hint').allTextContents()
+    const responsePromise = page.waitForResponse(
+      (r) => r.url().endsWith('/api/waitlist') && r.request().method() === 'POST',
+    )
+    await form.getByRole('button', { name: 'Entrar na lista' }).click()
+    const response = await responsePromise
+    expect(response.status()).toBe(201)
+    return { hint, preferred: response.request().postDataJSON().preferred_date }
+  }
+
+  // Data pré-selecionada pela página: não é preferência.
+  await openWizard(page)
+  await expect(page.locator('.bk-calendar__day.is-selected')).toHaveCount(1)
+  expect(await join(`auto.${stamp}@example.com`)).toEqual({ hint: [], preferred: null })
+
+  // Data escolhida no calendário: vai como preferida e o texto diz o que acontece.
+  await openWizard(page)
+  await pickDate(page, date)
+  const chosen = await join(`escolhida.${stamp}@example.com`)
+  expect(chosen.preferred).toBe(date)
+  expect(chosen.hint).toHaveLength(1)
+  const { m, d } = parts(date)
+  expect(chosen.hint[0]).toContain(`${d} de ${MONTHS[m - 1]}`)
+  expect(chosen.hint[0]).toContain('só')
+
+  // Trocar a modalidade desfaz a escolha.
+  await openWizard(page)
+  await pickDate(page, date)
+  await page.getByRole('radio', { name: 'Rio de Janeiro' }).click()
+  await page.getByRole('radio', { name: 'Online' }).click()
+  await expect(page.locator('.bk-calendar__day.is-selected')).toHaveCount(1)
+  expect(await join(`trocou.${stamp}@example.com`)).toEqual({ hint: [], preferred: null })
+})
+
+test('card de especialidade sem vagas: a busca termina e a paciente navega livremente', async ({
+  page,
+}) => {
+  const obstetricia = await specialtyBySlug(api, 'obstetricia')
+  const date = futureDate(4)
+  await openOnly(date, { specialty_id: obstetricia.id })
+
+  await page.goto('/')
+  await clickCard(page, 'Ginecologia')
+  await page.locator('#agendamento').scrollIntoViewIfNeeded()
+  // A busca acabou: nada selecionado e o calendário parado.
+  await expect(nextFree(page).getByRole('button')).toBeVisible()
+  await page.waitForLoadState('networkidle')
+  await expect(page.locator('.bk-calendar__day.is-selected')).toHaveCount(0)
+
+  // Vai para o mês seguinte (se já não estiver no último) e volta: o mês anterior fica.
+  const forward = page.getByRole('button', { name: 'Próximo mês' })
+  if (await forward.isEnabled()) await forward.click()
+  await expect(page.getByText('Carregando agenda…')).toBeHidden()
+  const heading = calendarHeading(page)
+  const before = await heading.textContent()
+  await page.getByRole('button', { name: 'Mês anterior' }).click()
+  await expect(heading).not.toHaveText(before)
+  const after = await heading.textContent()
+  await page.waitForTimeout(700) // o defeito empurrava de volta logo depois do clique
+  await expect(heading).toHaveText(after)
+
+  // Outro card inicia uma nova busca, que encontra a vaga.
+  await clickCard(page, 'Obstetrícia')
+  await expect(dayButton(page, date)).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('radio', { name: '09:00', exact: true })).toHaveAttribute(
+    'aria-checked',
+    'true',
+  )
+
+  // E voltar ao primeiro limpa a seleção e volta a terminar sem vaga.
+  await clickCard(page, 'Ginecologia')
+  await expect(page.locator('.bk-calendar__day.is-selected')).toHaveCount(0)
 })

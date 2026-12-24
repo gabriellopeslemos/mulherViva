@@ -27,7 +27,7 @@ from ..schemas import (
 )
 from ..services import appointments as lifecycle
 from ..services import notifications
-from ..services.slots import get_available_slots
+from ..services.slots import get_available_slots, last_bookable_date
 
 router = APIRouter(prefix="/api", tags=["public"])
 
@@ -116,7 +116,8 @@ def available_slots(
                 slots=[SlotOut(start=s, end=e, location=loc) for s, e, loc in slots],
             )
             for day, slots in slots_by_day.items()
-        ]
+        ],
+        last_date=last_bookable_date(db),
     )
 
 
@@ -177,7 +178,8 @@ def managed_booking_slots(
                 slots=[SlotOut(start=s, end=e, location=loc) for s, e, loc in slots],
             )
             for day, slots in slots_by_day.items()
-        ]
+        ],
+        last_date=last_bookable_date(db),
     )
 
 

@@ -4,6 +4,9 @@ import {
   adminApi,
   specialtyBySlug,
   openDay,
+  createPeriod,
+  createRule,
+  backendWeekday,
   futureDate,
   getSlots,
   bookViaApi,
@@ -281,6 +284,176 @@ test.describe('autogestão pelo link', () => {
     } finally {
       if (appt) await admin.ctx.patch(`/api/admin/appointments/${appt.id}`, { data: { status: 'cancelled' } })
       await cleanup()
+    }
+  })
+
+  // ---- escolha do novo horário ----
+
+  const chipName = (date) => {
+    const [, m, d] = parts(date)
+    return new RegExp(`^\\D+${d} ${MONTHS_SHORT[m - 1]}$`)
+  }
+  const dayChip = (card, date) => card.getByRole('button', { name: chipName(date) })
+  const timeChips = (card) => card.getByRole('button', { name: /^\d{2}:\d{2}$/ })
+
+  async function openReschedule(page, token) {
+    await page.goto(`/?manage=${token}`)
+    const card = page.locator('.manage-card')
+    await card.getByRole('button', { name: 'Reagendar' }).click()
+    await expect(card.getByText('Escolha um novo horário')).toBeVisible()
+    return card
+  }
+
+  /** Abre `location` só em `date` (a vigência dura um único dia). */
+  async function openOnly(date, location = 'online') {
+    const period = await createPeriod(admin.ctx, date, date)
+    await createRule(admin.ctx, {
+      period_id: period.id,
+      weekday: backendWeekday(date),
+      start_time: '09:00:00',
+      end_time: '12:00:00',
+      location,
+    })
+    return period
+  }
+
+  const removeAppointment = (appt) => admin.ctx.delete(`/api/admin/appointments/${appt.id}`)
+
+  test('reagendar mostra só os horários da modalidade da consulta, sem repetir', async ({ page }) => {
+    const date = futureDate(4)
+    const otherModalityDate = futureDate(5)
+    // Presencial que também atende online: cada horário existe nas duas modalidades.
+    await openDay(admin.ctx, date, {
+      location: 'presencial_rj',
+      start_time: '09:00:00',
+      end_time: '11:00:00',
+      also_online: true,
+    })
+    // Mesma vigência seria a vencedora; esta, de um dia só, abre apenas presencial.
+    await openOnly(otherModalityDate, 'presencial_rj')
+    const spec = await specialtyBySlug(api)
+    const appt = await bookViaApi(api, { specialtyId: spec.id, date, start: '09:00:00', type: 'online' })
+    try {
+      const card = await openReschedule(page, appt.token)
+      await expect(dayChip(card, date)).toBeEnabled()
+      await expect(dayChip(card, otherModalityDate)).toBeDisabled()
+
+      await dayChip(card, date).click()
+      await expect(timeChips(card)).toHaveText(['09:00', '10:00'])
+      await card.getByRole('button', { name: '10:00', exact: true }).click()
+      await expect(card.locator('.booking-chip.is-selected', { hasText: '10:00' })).toHaveCount(1)
+      await card.getByRole('button', { name: 'Confirmar novo horário' }).click()
+      await expect(card.getByText('Sua consulta foi reagendada com sucesso.')).toBeVisible()
+    } finally {
+      await removeAppointment(appt)
+    }
+  })
+
+  test('consulta presencial em Brasília continua podendo ser reagendada', async ({ page }) => {
+    const date = futureDate(4)
+    await openDay(admin.ctx, date, { location: 'presencial_bsb' })
+    const spec = await specialtyBySlug(api)
+    const appt = await bookViaApi(api, { specialtyId: spec.id, date, start: '09:00:00' })
+    try {
+      const card = await openReschedule(page, appt.token)
+      await dayChip(card, date).click()
+      await card.getByRole('button', { name: '11:00', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirmar novo horário' }).click()
+      await expect(card.getByText('Sua consulta foi reagendada com sucesso.')).toBeVisible()
+    } finally {
+      await removeAppointment(appt)
+    }
+  })
+
+  test('horário perdido ao reagendar: o aviso continua visível depois de recarregar', async ({
+    page,
+  }) => {
+    const date = futureDate(4)
+    await openDay(admin.ctx, date, { location: 'online' })
+    const spec = await specialtyBySlug(api)
+    const appt = await bookViaApi(api, { specialtyId: spec.id, date, start: '09:00:00', type: 'online' })
+    let rival
+    try {
+      const card = await openReschedule(page, appt.token)
+      await dayChip(card, date).click()
+      await card.getByRole('button', { name: '10:00', exact: true }).click()
+      rival = await bookViaApi(api, { specialtyId: spec.id, date, start: '10:00:00', type: 'online' })
+
+      // Segura a recarga para ver o aviso durante e depois dela.
+      let release
+      const gate = new Promise((resolve) => (release = resolve))
+      await page.route('**/api/bookings/manage/*/slots**', async (route) => {
+        await gate
+        await route.continue()
+      })
+      await card.getByRole('button', { name: 'Confirmar novo horário' }).click()
+      const warning = card.getByText('Esse horário acabou de ser reservado. Escolha outro.')
+      await expect(card.getByText('Carregando horários...')).toBeVisible()
+      await expect(warning).toBeVisible()
+      release()
+
+      await dayChip(card, date).click()
+      await expect(timeChips(card)).toHaveText(['09:00', '11:00'])
+      await expect(warning).toBeVisible()
+    } finally {
+      await removeAppointment(appt)
+      if (rival) await removeAppointment(rival)
+    }
+  })
+
+  test('reagendar alcança toda a antecedência configurada, em consultas de até 31 dias', async ({
+    page,
+  }) => {
+    const near = futureDate(3)
+    const far = futureDate(100)
+    await openOnly(near)
+    await openOnly(far)
+    await setSettings(admin.ctx, { max_booking_advance_days: 120 })
+    const spec = await specialtyBySlug(api)
+    const appt = await bookViaApi(api, { specialtyId: spec.id, date: near, start: '09:00:00', type: 'online' })
+    const ranges = []
+    page.on('request', (r) => {
+      const url = new URL(r.url())
+      if (!url.pathname.endsWith('/slots')) return
+      const [from, to] = ['date_from', 'date_to'].map((k) => Date.parse(url.searchParams.get(k)))
+      ranges.push((to - from) / 86_400_000 + 1)
+    })
+    try {
+      const card = await openReschedule(page, appt.token)
+      await expect(dayChip(card, near)).toBeEnabled()
+      await expect(card.getByRole('button', { name: 'Datas anteriores' })).toBeDisabled()
+
+      // Pula direto para a próxima página com vaga e consegue voltar.
+      await card.getByRole('button', { name: 'Próximas datas' }).click()
+      await expect(dayChip(card, far)).toBeEnabled()
+      await card.getByRole('button', { name: 'Datas anteriores' }).click()
+      await expect(dayChip(card, near)).toBeEnabled()
+      await card.getByRole('button', { name: 'Próximas datas' }).click()
+
+      await dayChip(card, far).click()
+      await card.getByRole('button', { name: '10:00', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirmar novo horário' }).click()
+      await expect(card.getByText('Sua consulta foi reagendada com sucesso.')).toBeVisible()
+      expect((await (await api.get(`/api/bookings/manage/${appt.token}`)).json()).date).toBe(far)
+      expect(Math.max(...ranges)).toBeLessThanOrEqual(31)
+    } finally {
+      await removeAppointment(appt)
+    }
+  })
+
+  test('sem vaga no prazo: a tela informa a antecedência configurada', async ({ page }) => {
+    const date = futureDate(3)
+    const period = await openOnly(date)
+    const spec = await specialtyBySlug(api)
+    const appt = await bookViaApi(api, { specialtyId: spec.id, date, start: '09:00:00', type: 'online' })
+    try {
+      await admin.ctx.delete(`/api/admin/availability/periods/${period.id}`)
+      await setSettings(admin.ctx, { max_booking_advance_days: 45 })
+      const card = await openReschedule(page, appt.token)
+      await expect(card.getByText('Sem horários disponíveis nos próximos 45 dias.')).toBeVisible()
+      await expect(card.getByRole('button', { name: 'Próximas datas' })).toHaveCount(0)
+    } finally {
+      await removeAppointment(appt)
     }
   })
 })

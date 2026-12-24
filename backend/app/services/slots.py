@@ -222,25 +222,29 @@ def compute_day_slots(
     return slots
 
 
+def last_bookable_date(db: Session) -> date | None:
+    """Last day patients may book today; None when the advance is unlimited."""
+    days = get_int_setting(
+        db, "max_booking_advance_days", get_settings().max_booking_advance_days
+    )
+    return date.today() + timedelta(days=days) if days > 0 else None
+
+
 def get_available_slots(
     db: Session,
     specialty: Specialty,
     date_from: date,
     date_to: date,
     buffer_min: int | None = None,
-    max_advance_days: int | None = None,
     exclude_appointment_id: int | None = None,
 ) -> dict[date, list[tuple[time, time, str]]]:
     settings = get_settings()
     if buffer_min is None:
         buffer_min = get_int_setting(db, "buffer_minutes", settings.buffer_minutes)
     date_to = min(date_to, date_from + timedelta(days=MAX_RANGE_DAYS - 1))
-    if max_advance_days is None:
-        max_advance_days = get_int_setting(
-            db, "max_booking_advance_days", settings.max_booking_advance_days
-        )
-    if max_advance_days > 0:
-        date_to = min(date_to, date.today() + timedelta(days=max_advance_days))
+    last_date = last_bookable_date(db)
+    if last_date is not None:
+        date_to = min(date_to, last_date)
 
     rules = list(
         db.scalars(

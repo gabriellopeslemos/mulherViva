@@ -2,6 +2,19 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { AnimatePresence, animate, motion, useReducedMotion } from 'framer-motion'
 import { api } from '../lib/api'
 import { RETENTION_NOTICE } from '../lib/privacy'
+import {
+  addMonths,
+  daysBetween,
+  isSameSlot,
+  monthOf,
+  parseIsoDate,
+  slotKey,
+  slotsOn,
+  specialtiesForSlot,
+  specialtiesOnDate,
+  toIsoDate,
+} from '../lib/slots'
+import { useAgenda } from '../lib/useAgenda'
 import RecoverBooking from './RecoverBooking'
 import '../styles/booking.css'
 
@@ -29,7 +42,6 @@ const WEEKDAYS_LONG = [
   'sexta-feira',
   'sábado',
 ]
-const MAX_MONTHS_AHEAD = 2
 
 const STEPS = [
   { id: 1, label: 'Data e horário' },
@@ -38,49 +50,27 @@ const STEPS = [
   { id: 4, label: 'Confirmação' },
 ]
 
-function toIso(date) {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
-}
-
-function parseIso(iso) {
-  const [y, m, d] = iso.split('-').map(Number)
-  return new Date(y, m - 1, d)
-}
-
-function monthPartOf(iso) {
-  const d = parseIso(iso)
-  return `${d.getFullYear()}-${d.getMonth()}`
-}
-
 function fmtTime(t) {
   return t.slice(0, 5)
 }
 
 function fmtLongDate(iso) {
-  const d = parseIso(iso)
+  const d = parseIsoDate(iso)
   const text = `${WEEKDAYS_LONG[d.getDay()]}, ${d.getDate()} de ${MONTHS_LONG[d.getMonth()]}`
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
 function fmtShortDate(iso) {
-  const d = parseIso(iso)
+  const d = parseIsoDate(iso)
   return `${d.getDate()} de ${MONTHS_LONG[d.getMonth()]}`
 }
 
-function startOfToday() {
-  const now = new Date()
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate())
-}
-
 // "Hoje", "Amanhã" or the weekday name, for the "next free slot" shortcut.
-function relativeDayLabel(iso, today) {
-  const diff = Math.round((parseIso(iso) - today) / 86_400_000)
+function relativeDayLabel(iso, todayIso) {
+  const diff = daysBetween(todayIso, iso)
   if (diff === 0) return 'Hoje'
   if (diff === 1) return 'Amanhã'
-  return WEEKDAYS_LONG[parseIso(iso).getDay()]
+  return WEEKDAYS_LONG[parseIsoDate(iso).getDay()]
 }
 
 function periodOf(start) {
@@ -152,13 +142,14 @@ const MODALITIES = [
 const MODALITY_BY_ID = Object.fromEntries(MODALITIES.map((m) => [m.id, m]))
 const MODALITY_LABELS = Object.fromEntries(MODALITIES.map((m) => [m.id, m.title]))
 
-function buildMonthMatrix(cursor) {
-  const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1)
+function buildMonthMatrix(month) {
+  const first = parseIsoDate(`${month}-01`)
+  const last = new Date(first.getFullYear(), first.getMonth() + 1, 0)
   const start = new Date(first)
   start.setDate(1 - first.getDay())
   const weeks = []
   const probe = new Date(start)
-  while (probe <= new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0) || weeks.length === 0) {
+  while (probe <= last) {
     const week = []
     for (let i = 0; i < 7; i += 1) {
       week.push(new Date(probe))
@@ -507,13 +498,14 @@ export default function BookingSection({ presetSpecialty } = {}) {
   const [specialties, setSpecialties] = useState([])
   const [unavailable, setUnavailable] = useState(false)
   const [specialtyId, setSpecialtyId] = useState(null)
-  const [cursor, setCursor] = useState(() => {
-    const t = startOfToday()
-    return new Date(t.getFullYear(), t.getMonth(), 1)
-  })
-  const [monthCache, setMonthCache] = useState({})
+  const todayIso = toIsoDate(new Date())
+  // Month on display ('YYYY-MM').
+  const [month, setMonth] = useState(() => monthOf(todayIso))
   const [selectedDate, setSelectedDate] = useState(null)
   const [selectedSlot, setSelectedSlot] = useState(null)
+  // `selectedDate` is usually pre-selected by the page; this one is only set
+  // when the patient picks a day on the calendar (waitlist preference).
+  const [chosenDate, setChosenDate] = useState(null)
   const [step, setStep] = useState(1)
   // +1 forward, -1 back, 0 before any navigation (no entrance on page load).
   const [direction, setDirection] = useState(0)
@@ -602,95 +594,6 @@ export default function BookingSection({ presetSpecialty } = {}) {
   }, [shouldLoad])
 
   const specialty = specialties.find((s) => s.id === specialtyId) || null
-  const monthPart = `${cursor.getFullYear()}-${cursor.getMonth()}`
-
-  // The calendar is specialty-agnostic: a day is bookable when ANY specialty
-  // has an open slot. So we load every specialty's month and merge for the
-  // calendar, then narrow to the chosen specialty once the patient picks one.
-  useEffect(() => {
-    if (specialties.length === 0) return
-    const today = startOfToday()
-    const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1)
-    const last = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0)
-    // Navigation never goes before the current month, so `last >= today` always.
-    const from = first < today ? today : first
-    specialties.forEach((s) => {
-      const key = `${s.id}:${monthPart}`
-      if (monthCache[key]) return
-      api
-        .get(`/api/slots?specialty_id=${s.id}&date_from=${toIso(from)}&date_to=${toIso(last)}`)
-        .then((data) => {
-          const map = {}
-          data.days.forEach((d) => {
-            map[d.date] = d.slots
-          })
-          setMonthCache((c) => ({ ...c, [key]: map }))
-        })
-        .catch(() => setError('Não foi possível carregar a agenda. Tente novamente.'))
-    })
-  }, [specialties, monthPart, cursor, monthCache])
-
-  const monthMaps = useMemo(
-    () => specialties.map((s) => monthCache[`${s.id}:${monthPart}`]).filter(Boolean),
-    [specialties, monthCache, monthPart],
-  )
-  const loadingMonth = specialties.length > 0 && monthMaps.length < specialties.length
-
-  const matchesFilter = (slot) => slot.location === modality
-
-  const monthHasSlots = monthMaps.some((m) => Object.values(m).some((s) => s.some(matchesFilter)))
-
-  const dayHasAvailability = (iso) => monthMaps.some((m) => m[iso]?.some(matchesFilter) ?? false)
-
-  const today = startOfToday()
-  const todayIso = toIso(today)
-  const minMonth = new Date(today.getFullYear(), today.getMonth(), 1)
-  const maxMonth = new Date(today.getFullYear(), today.getMonth() + MAX_MONTHS_AHEAD, 1)
-  const canPrevMonth = cursor > minMonth
-  const canNextMonth = cursor < maxMonth
-
-  // Specialties that actually have an open slot on the picked date.
-  const dateSpecialties = useMemo(() => {
-    if (!selectedDate) return []
-    const part = monthPartOf(selectedDate)
-    return specialties.filter(
-      (s) => monthCache[`${s.id}:${part}`]?.[selectedDate]?.some(matchesFilter) ?? false,
-    )
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [specialties, monthCache, selectedDate, modality])
-
-  // Times are the same for every specialty, so we can show them right away —
-  // using the chosen specialty, or the first available one as a stand-in.
-  const slotSpecialtyId = specialtyId || dateSpecialties[0]?.id || null
-
-  const daySlots = useMemo(() => {
-    if (!selectedDate || !slotSpecialtyId) return []
-    const key = `${slotSpecialtyId}:${monthPartOf(selectedDate)}`
-    return (monthCache[key]?.[selectedDate] || []).filter(matchesFilter)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monthCache, selectedDate, slotSpecialtyId, modality])
-
-  const slotGroups = useMemo(() => {
-    const groups = { Manhã: [], Tarde: [], Noite: [] }
-    daySlots.forEach((slot) => groups[periodOf(slot.start)].push(slot))
-    return PERIOD_ORDER.filter((p) => groups[p].length > 0).map((p) => ({
-      label: p,
-      slots: groups[p],
-    }))
-  }, [daySlots])
-
-  // Specialties that offer exactly the chosen slot (same start + modality).
-  // Slot grids differ per specialty duration, so this can be narrower than
-  // `dateSpecialties`.
-  const slotSpecialties = useMemo(() => {
-    if (!selectedDate || !selectedSlot) return []
-    const part = monthPartOf(selectedDate)
-    return specialties.filter((s) =>
-      (monthCache[`${s.id}:${part}`]?.[selectedDate] || []).some(
-        (x) => x.start === selectedSlot.start && x.location === selectedSlot.location,
-      ),
-    )
-  }, [specialties, monthCache, selectedDate, selectedSlot])
 
   // A specialty card's "Agendar Consulta" link sets this to its title; once
   // specialties load we resolve it to a real specialty id (admin-edited names
@@ -701,32 +604,96 @@ export default function BookingSection({ presetSpecialty } = {}) {
     return specialties.find((s) => s.name.toLowerCase().includes(needle))?.id ?? null
   }, [presetSpecialty, specialties])
 
-  // Earliest open slot for the chosen modality across every month loaded so
-  // far, optionally restricted to a set of specialties. Drives both the
-  // "Próximo horário livre" shortcut and the initial auto-selection.
-  const findNextFree = (targetSpecialties) => {
-    let best = null
-    targetSpecialties.forEach((s) => {
-      Object.entries(monthCache).forEach(([key, map]) => {
-        if (!key.startsWith(`${s.id}:`)) return
-        Object.entries(map).forEach(([iso, slots]) => {
-          if (iso < todayIso) return
-          slots.filter(matchesFilter).forEach((slot) => {
-            if (!best || iso < best.iso || (iso === best.iso && slot.start < best.slot.start)) {
-              best = { iso, slot, specialtyId: s.id }
-            }
-          })
-        })
-      })
-    })
-    return best
+  // What the auto-pick searches: the clicked card's specialty, or all of them.
+  const targetSpecialties = useMemo(
+    () =>
+      presetSpecialtyId ? specialties.filter((s) => s.id === presetSpecialtyId) : specialties,
+    [specialties, presetSpecialtyId],
+  )
+
+  // The calendar is specialty-agnostic: a day is bookable when ANY specialty
+  // has an open slot. So we load every specialty's month and merge for the
+  // calendar, then narrow to the chosen specialty once the patient picks one.
+  const handleAgendaError = useCallback(
+    () => setError('Não foi possível carregar a agenda. Tente novamente.'),
+    [],
+  )
+  const { agenda, horizon, nextFree, targetFree, loadingMonth, reload } = useAgenda({
+    specialties,
+    target: targetSpecialties,
+    month,
+    modality,
+    todayIso,
+    onError: handleAgendaError,
+  })
+
+  const dayHasAvailability = (iso) =>
+    specialtiesOnDate(agenda, specialties, iso, modality).length > 0
+  const monthHasSlots = Object.values(agenda[month] ?? {}).some((days) =>
+    Object.keys(days).some(dayHasAvailability),
+  )
+
+  const canPrevMonth = month > monthOf(todayIso)
+  const canNextMonth = month < monthOf(horizon)
+
+  // Specialties that actually have an open slot on the picked date.
+  const dateSpecialties = useMemo(
+    () => (selectedDate ? specialtiesOnDate(agenda, specialties, selectedDate, modality) : []),
+    [specialties, agenda, selectedDate, modality],
+  )
+
+  // Times are the same for every specialty, so we can show them right away —
+  // using the chosen specialty, or the first available one as a stand-in.
+  const slotSpecialtyId = specialtyId || dateSpecialties[0]?.id || null
+
+  const daySlots = useMemo(
+    () =>
+      selectedDate && slotSpecialtyId
+        ? slotsOn(agenda, slotSpecialtyId, selectedDate, modality)
+        : [],
+    [agenda, selectedDate, slotSpecialtyId, modality],
+  )
+
+  const slotGroups = useMemo(() => {
+    const groups = { Manhã: [], Tarde: [], Noite: [] }
+    daySlots.forEach((slot) => groups[periodOf(slot.start)].push(slot))
+    return PERIOD_ORDER.filter((p) => groups[p].length > 0).map((p) => ({
+      label: p,
+      slots: groups[p],
+    }))
+  }, [daySlots])
+
+  const slotSpecialties = useMemo(
+    () =>
+      selectedDate && selectedSlot
+        ? specialtiesForSlot(agenda, specialties, selectedDate, selectedSlot)
+        : [],
+    [specialties, agenda, selectedDate, selectedSlot],
+  )
+
+  // The auto-pick runs once per search. It is over when it finds a slot, when
+  // it reaches the booking horizon, or when the patient takes the calendar over.
+  // Each search has an id, and `activeSearchRef` holds the one still running
+  // (null = none), so a late effect of a previous search can neither finish nor
+  // fill in the one that replaced it.
+  const [searchId, setSearchId] = useState(1)
+  const lastSearchRef = useRef(1)
+  const activeSearchRef = useRef(1)
+
+  const clearSelection = () => {
+    setSelectedDate(null)
+    setChosenDate(null)
+    setSpecialtyId(null)
+    setSelectedSlot(null)
   }
 
-  const nextFree = useMemo(
-    () => findNextFree(specialties),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [monthCache, specialties, modality, todayIso],
-  )
+  const restartSearch = () => {
+    lastSearchRef.current += 1
+    activeSearchRef.current = lastSearchRef.current
+    setSearchId(lastSearchRef.current)
+    clearSelection()
+    setMonth(monthOf(todayIso))
+  }
 
   // Tracks which preset we're currently honouring so a repeat click on the
   // same card doesn't re-run the search, while a click on a *different* card
@@ -735,57 +702,29 @@ export default function BookingSection({ presetSpecialty } = {}) {
   useEffect(() => {
     if (presetSpecialty && pendingPresetRef.current !== presetSpecialty) {
       pendingPresetRef.current = presetSpecialty
-      setSelectedDate(null)
-      setSpecialtyId(null)
-      setSelectedSlot(null)
+      restartSearch()
       setStep(1)
-      setCursor(new Date(today.getFullYear(), today.getMonth(), 1))
     }
-  }, [presetSpecialty, today])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetSpecialty])
 
   // Land the patient on a ready-to-confirm booking: pre-select the next open
-  // date and its first time slot once the agenda finishes loading. Runs once
-  // (or rolls forward a month when the current one has nothing open).
-  // When a preset specialty is pending, only that specialty is searched.
-  const autoPickedRef = useRef(false)
+  // date and its first time slot once the search over the agenda finishes.
   useEffect(() => {
-    if (selectedDate || loadingMonth) return
-    if (specialties.length === 0) return
-    if (!presetSpecialty && autoPickedRef.current) return
-
-    const targetSpecialties = presetSpecialtyId
-      ? specialties.filter((s) => s.id === presetSpecialtyId)
-      : specialties
-    const found = findNextFree(targetSpecialties)
+    if (activeSearchRef.current !== searchId) return
+    if (specialties.length === 0 || targetFree.status === 'pending') return
+    activeSearchRef.current = null
+    if (targetFree.status === 'none') return
 
     // Intentional one-shot sync of selection from asynchronously-loaded agenda
     // data; the ref guard keeps it from cascading.
     /* eslint-disable react-hooks/set-state-in-effect */
-    if (found) {
-      autoPickedRef.current = true
-      const d = parseIso(found.iso)
-      setCursor(new Date(d.getFullYear(), d.getMonth(), 1))
-      setSelectedDate(found.iso)
-      setSpecialtyId(found.specialtyId)
-      setSelectedSlot(found.slot)
-    } else if (canNextMonth) {
-      setCursor((c) => new Date(c.getFullYear(), c.getMonth() + 1, 1))
-    } else {
-      autoPickedRef.current = true
-    }
+    setMonth(monthOf(targetFree.iso))
+    setSelectedDate(targetFree.iso)
+    setSpecialtyId(targetFree.specialtyId)
+    setSelectedSlot(targetFree.slot)
     /* eslint-enable react-hooks/set-state-in-effect */
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    loadingMonth,
-    monthCache,
-    specialties,
-    cursor,
-    selectedDate,
-    canNextMonth,
-    modality,
-    presetSpecialty,
-    presetSpecialtyId,
-  ])
+  }, [targetFree, specialties, searchId])
 
   // Switching modality re-runs the auto-pick so the soonest matching date and
   // time are surfaced right away.
@@ -793,22 +732,22 @@ export default function BookingSection({ presetSpecialty } = {}) {
     if (id === modality) return
     setError(null)
     setModality(id)
-    autoPickedRef.current = false
-    setSelectedDate(null)
-    setSpecialtyId(null)
-    setSelectedSlot(null)
-    setCursor(() => new Date(today.getFullYear(), today.getMonth(), 1))
+    restartSearch()
+  }
+
+  const changeMonth = (delta) => {
+    activeSearchRef.current = null
+    setMonth((m) => addMonths(m, delta))
   }
 
   const pickDate = (iso) => {
     // Keep the specialty if it still has slots on the new day, otherwise the
     // patient re-picks one among those available on that date.
     const keptSpecialty =
-      specialtyId &&
-      (monthCache[`${specialtyId}:${monthPartOf(iso)}`]?.[iso]?.some(matchesFilter) ?? false)
-        ? specialtyId
-        : null
+      specialtyId && slotsOn(agenda, specialtyId, iso, modality).length > 0 ? specialtyId : null
+    activeSearchRef.current = null
     setSelectedDate(iso)
+    setChosenDate(iso)
     setSpecialtyId(keptSpecialty)
     setSelectedSlot(null)
     setError(null)
@@ -820,16 +759,16 @@ export default function BookingSection({ presetSpecialty } = {}) {
   }
 
   const pickNextFree = () => {
-    if (!nextFree) return
-    const d = parseIso(nextFree.iso)
-    setCursor(new Date(d.getFullYear(), d.getMonth(), 1))
-    setSelectedDate(nextFree.iso)
-    setSelectedSlot(nextFree.slot)
+    if (nextFree.status !== 'found') return
+    const { iso, slot } = nextFree
+    activeSearchRef.current = null
+    setMonth(monthOf(iso))
+    setSelectedDate(iso)
+    // Asking for the soonest slot is not a preference for that date.
+    setChosenDate(null)
+    setSelectedSlot(slot)
     setSpecialtyId((cur) =>
-      cur &&
-      monthCache[`${cur}:${monthPartOf(nextFree.iso)}`]?.[nextFree.iso]?.some(
-        (x) => x.start === nextFree.slot.start && x.location === nextFree.slot.location,
-      )
+      specialtiesForSlot(agenda, specialties, iso, slot).some((s) => s.id === cur)
         ? cur
         : nextFree.specialtyId,
     )
@@ -901,13 +840,10 @@ export default function BookingSection({ presetSpecialty } = {}) {
 
   const reset = () => {
     setConfirmation(null)
-    setSpecialtyId(null)
-    setSelectedDate(null)
-    setSelectedSlot(null)
+    restartSearch()
     setForm({ name: '', phone: '', email: '', firstVisit: null })
-    setMonthCache({})
+    reload()
     setError(null)
-    autoPickedRef.current = false
     // A fresh booking reads as moving on, not going back.
     setDirection(1)
     setStep(1)
@@ -930,7 +866,7 @@ export default function BookingSection({ presetSpecialty } = {}) {
       setConfirmation(booking)
     } catch (err) {
       if (err.status === 409) {
-        setMonthCache({})
+        reload()
         setSelectedSlot(null)
         changeStep(1)
         setError('Esse horário acabou de ser reservado. Escolha outro, por favor.')
@@ -959,7 +895,7 @@ export default function BookingSection({ presetSpecialty } = {}) {
         client_name: waitlistForm.name.trim(),
         client_email: waitlistForm.email.trim(),
         client_phone: waitlistForm.phone.trim() || null,
-        preferred_date: selectedDate || null,
+        preferred_date: chosenDate,
       })
       setWaitlistDone(true)
     } catch (err) {
@@ -1156,9 +1092,9 @@ export default function BookingSection({ presetSpecialty } = {}) {
                   </div>
                 )}
                 {!waitlistDone && <p className="bk-privacy">{RETENTION_NOTICE}</p>}
-                {!waitlistDone && selectedDate && (
+                {!waitlistDone && chosenDate && (
                   <p className="bk-hint bk-waitlist__hint">
-                    Vamos priorizar horários em {fmtLongDate(selectedDate)}.
+                    Você escolheu {fmtLongDate(chosenDate)}: avisaremos só se um horário abrir nesse dia.
                   </p>
                 )}
                 {waitlistError && (
@@ -1230,18 +1166,18 @@ export default function BookingSection({ presetSpecialty } = {}) {
                     </span>
                     <div>
                       <span className="bk-nextfree__label">Próximo horário livre:</span>
-                      {nextFree ? (
+                      {nextFree.status === 'found' ? (
                         <button
                           type="button"
                           className="bk-nextfree__link"
                           onClick={pickNextFree}
                         >
-                          {relativeDayLabel(nextFree.iso, today)}, {fmtShortDate(nextFree.iso)} às{' '}
+                          {relativeDayLabel(nextFree.iso, todayIso)}, {fmtShortDate(nextFree.iso)} às{' '}
                           {fmtTime(nextFree.slot.start)}
                         </button>
                       ) : (
                         <span className="bk-nextfree__empty">
-                          {loadingMonth ? 'Buscando…' : 'Nenhum nas próximas semanas'}
+                          {specialties.length > 0 && nextFree.status === 'pending' ? 'Buscando…' : 'Nenhum nas próximas semanas'}
                         </span>
                       )}
                     </div>
@@ -1254,23 +1190,19 @@ export default function BookingSection({ presetSpecialty } = {}) {
                     <button
                       type="button"
                       className="bk-iconbtn"
-                      onClick={() =>
-                        setCursor((c) => new Date(c.getFullYear(), c.getMonth() - 1, 1))
-                      }
+                      onClick={() => changeMonth(-1)}
                       disabled={!canPrevMonth}
                       aria-label="Mês anterior"
                     >
                       <ChevronIcon dir="left" />
                     </button>
                     <strong aria-live="polite">
-                      {MONTHS_LONG[cursor.getMonth()]} {cursor.getFullYear()}
+                      {MONTHS_LONG[Number(month.slice(5)) - 1]} {month.slice(0, 4)}
                     </strong>
                     <button
                       type="button"
                       className="bk-iconbtn"
-                      onClick={() =>
-                        setCursor((c) => new Date(c.getFullYear(), c.getMonth() + 1, 1))
-                      }
+                      onClick={() => changeMonth(1)}
                       disabled={!canNextMonth}
                       aria-label="Próximo mês"
                     >
@@ -1283,11 +1215,11 @@ export default function BookingSection({ presetSpecialty } = {}) {
                         {w}
                       </span>
                     ))}
-                    {buildMonthMatrix(cursor)
+                    {buildMonthMatrix(month)
                       .flat()
                       .map((day) => {
-                        const iso = toIso(day)
-                        const inMonth = day.getMonth() === cursor.getMonth()
+                        const iso = toIsoDate(day)
+                        const inMonth = monthOf(iso) === month
                         const enabled = inMonth && dayHasAvailability(iso)
                         const isToday = iso === todayIso
                         return (
@@ -1359,12 +1291,10 @@ export default function BookingSection({ presetSpecialty } = {}) {
                                   <span className="bk-slotlist__label">{group.label}</span>
                                 )}
                                 {group.slots.map((slot) => {
-                                  const isSel =
-                                    selectedSlot?.start === slot.start &&
-                                    selectedSlot?.location === slot.location
+                                  const isSel = isSameSlot(selectedSlot, slot)
                                   return (
                                     <button
-                                      key={`${slot.start}-${slot.location}`}
+                                      key={slotKey(slot)}
                                       type="button"
                                       role="radio"
                                       aria-checked={isSel}
@@ -1699,11 +1629,11 @@ export default function BookingSection({ presetSpecialty } = {}) {
                     <div className="bk-ticket__when">
                       <div className="bk-ticket__stamp" aria-hidden="true">
                         <span className="bk-ticket__month">
-                          {MONTHS_LONG[parseIso(selectedDate).getMonth()].slice(0, 3)}
+                          {MONTHS_LONG[parseIsoDate(selectedDate).getMonth()].slice(0, 3)}
                         </span>
-                        <span className="bk-ticket__day">{parseIso(selectedDate).getDate()}</span>
+                        <span className="bk-ticket__day">{parseIsoDate(selectedDate).getDate()}</span>
                         <span className="bk-ticket__weekday">
-                          {WEEKDAY_HEAD[parseIso(selectedDate).getDay()]}
+                          {WEEKDAY_HEAD[parseIsoDate(selectedDate).getDay()]}
                         </span>
                         <AnimatePresence>
                           {confirmation && (
